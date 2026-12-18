@@ -952,6 +952,239 @@ test("[SD-016][SD-017] switches speech complexity without clearing history", asy
   }
 });
 
+test("[SD-018][SD-019][SD-020] selects personas and keeps their replies in history", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+
+    const cards = page.locator(".persona-picker button.persona");
+    await expect(cards).toHaveCount(3);
+    const names = await page.locator(".persona-name").allInnerTexts();
+    const descriptions = await page.locator(".persona-desc").allInnerTexts();
+    const avatars = await page
+      .locator(".persona-picker img")
+      .evaluateAll((images) => images.map((image) => image.getAttribute("src") ?? ""));
+    expect(names).toEqual(["Buddy", "Бариста", "Преподаватель"]);
+    expect(new Set(names).size).toBe(3);
+    expect(descriptions.every((value) => value.trim().length > 0)).toBe(true);
+    expect(new Set(descriptions).size).toBe(3);
+    expect(new Set(avatars).size).toBe(3);
+    expect(avatars).toEqual([
+      "/brand/bear.webp",
+      "/brand/barista.svg",
+      "/brand/teacher.svg",
+    ]);
+    await page.waitForFunction(() =>
+      Array.from(document.querySelectorAll(".persona-picker img")).every(
+        (image) =>
+          image instanceof HTMLImageElement &&
+          image.complete &&
+          image.naturalWidth > 0,
+      ),
+    );
+
+    const buddyButton = cards.filter({ hasText: "Buddy" });
+    const baristaButton = cards.filter({ hasText: "Бариста" });
+    const teacherButton = cards.filter({ hasText: "Преподаватель" });
+    await expect(buddyButton).toHaveAttribute("aria-pressed", "true");
+    await expect(baristaButton).toHaveAttribute("aria-pressed", "false");
+    await expect(teacherButton).toHaveAttribute("aria-pressed", "false");
+    const currentPersona = page.locator(".current-persona");
+    await expect(currentPersona).toContainText("Buddy");
+    await expect(currentPersona.locator("img")).toHaveAttribute(
+      "src",
+      "/brand/bear.webp",
+    );
+
+    // The persona strip and current persona keep the topic button accessible.
+    const emptyRects = await page.evaluate(() => {
+      const selectors = [".persona-picker", ".current-persona", "button.topic"];
+      return selectors.map((selector) => {
+        const element = document.querySelector(selector);
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        return {
+          left: rect.left,
+          right: rect.right,
+          top: rect.top,
+          bottom: rect.bottom,
+        };
+      });
+    });
+    expect(emptyRects.every((rect) => rect !== null)).toBe(true);
+    for (let i = 0; i < emptyRects.length; i += 1) {
+      for (let j = i + 1; j < emptyRects.length; j += 1) {
+        const a = emptyRects[i]!;
+        const b = emptyRects[j]!;
+        expect(
+          a.right <= b.left ||
+            b.right <= a.left ||
+            a.bottom <= b.top ||
+            b.bottom <= a.top,
+        ).toBe(true);
+      }
+    }
+    await expect(
+      page.getByRole("button", { name: "Предложить тему для разминки" }),
+    ).toBeVisible();
+
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() !== "POST" || !request.url().endsWith("/v1/turns")) return;
+      posts.push(request.method());
+    });
+    const labels = () => page.locator(".message .label").allInnerTexts();
+    const buddyReply = "That sounds great!";
+    const baristaReply = "Welcome to the café! What would you like to order?";
+    const teacherReply =
+      "Great! Let's practise that phrase together — try saying: 'I'd like a coffee, please.'";
+
+    // Turn 1 uses the default Buddy persona.
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const firstResult = await firstResponse;
+    expect(await firstResult.headerValue("x-e2e-persona")).toBe("buddy");
+    await expect(page.getByText(buddyReply, { exact: true })).toBeVisible();
+    expect(posts).toHaveLength(1);
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(await labels()).toEqual(["Вы", "Buddy"]);
+
+    // Mouse click selects Barista, releases focus and keeps the history.
+    await baristaButton.click();
+    await expect(baristaButton).toHaveAttribute("aria-pressed", "true");
+    await expect(buddyButton).toHaveAttribute("aria-pressed", "false");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("persona");
+    expect(posts).toHaveLength(1);
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(await labels()).toEqual(["Вы", "Buddy"]);
+    await expect(currentPersona).toContainText("Бариста");
+    await expect(currentPersona.locator("img")).toHaveAttribute(
+      "src",
+      "/brand/barista.svg",
+    );
+
+    // Space starts recording immediately after the mouse click on the persona card.
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const secondResult = await secondResponse;
+    expect(await secondResult.headerValue("x-e2e-persona")).toBe("barista");
+    await expect(page.getByText(baristaReply, { exact: true })).toBeVisible();
+    expect(posts).toHaveLength(2);
+    await expect(page.locator(".message")).toHaveCount(4);
+    expect(await labels()).toEqual(["Вы", "Buddy", "Вы", "Бариста"]);
+    const twoTurns = await page.locator(".message").allInnerTexts();
+    expect(twoTurns[0]).toContain("I like to practice English");
+    expect(twoTurns[1]).toContain(buddyReply);
+    expect(twoTurns[2]).toContain("I like to practice English");
+    expect(twoTurns[3]).toContain(baristaReply);
+    await expect(
+      page.locator(".message.buddy .label img").first(),
+    ).toHaveAttribute("src", "/brand/bear.webp");
+    await expect(
+      page.locator(".message.buddy .label img").nth(1),
+    ).toHaveAttribute("src", "/brand/barista.svg");
+
+    // Clicking the already active card blurs it and changes nothing else.
+    await baristaButton.click();
+    await expect(baristaButton).toHaveAttribute("aria-pressed", "true");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("persona");
+    await expect(page.locator(".message")).toHaveCount(4);
+    expect(posts).toHaveLength(2);
+
+    // Keyboard activation selects Teacher and keeps focus on the card.
+    await teacherButton.focus();
+    await page.keyboard.press("Enter");
+    await expect(teacherButton).toHaveAttribute("aria-pressed", "true");
+    await expect(baristaButton).toHaveAttribute("aria-pressed", "false");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).toContain("persona");
+    await expect(page.locator(".message")).toHaveCount(4);
+    await expect(currentPersona).toContainText("Преподаватель");
+    await expect(currentPersona.locator("img")).toHaveAttribute(
+      "src",
+      "/brand/teacher.svg",
+    );
+
+    // Turn 3 goes to Teacher, keeps the whole history and the earlier authors.
+    await page.locator(".conversation").click();
+    const thirdResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const thirdResult = await thirdResponse;
+    expect(await thirdResult.headerValue("x-e2e-persona")).toBe("teacher");
+    await expect(page.getByText(teacherReply, { exact: true })).toBeVisible();
+    expect(posts).toHaveLength(3);
+    await expect(page.locator(".message")).toHaveCount(6);
+    expect(await labels()).toEqual([
+      "Вы",
+      "Buddy",
+      "Вы",
+      "Бариста",
+      "Вы",
+      "Преподаватель",
+    ]);
+    const allTurns = await page.locator(".message").allInnerTexts();
+    expect(allTurns[0]).toContain("I like to practice English");
+    expect(allTurns[1]).toContain(buddyReply);
+    expect(allTurns[2]).toContain("I like to practice English");
+    expect(allTurns[3]).toContain(baristaReply);
+    expect(allTurns[4]).toContain("I like to practice English");
+    expect(allTurns[5]).toContain(teacherReply);
+
+    // The Markdown export keeps each reply under the persona that produced it.
+    const exportFile = join(scratch, "personas.md");
+    await hookDownload(app, exportFile);
+    await page
+      .getByRole("button", { name: "Скачать разговор в файл .md" })
+      .click();
+    await waitDownload(app);
+    expect(await readFile(exportFile, "utf8")).toBe(
+      "# Разговор с Buddy\n\n" +
+        "## Вы\n\nI like to practice English\n\n" +
+        "## Buddy\n\n" + buddyReply + "\n\n" +
+        "## Вы\n\nI like to practice English\n\n" +
+        "## Бариста\n\n" + baristaReply + "\n\n" +
+        "## Вы\n\nI like to practice English\n\n" +
+        "## Преподаватель\n\n" + teacherReply + "\n",
+    );
+  } finally {
+    await closeBuddy(app, "SD-018-SD-019-SD-020");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("denial and early keyup leave recording inactive", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
   let server: ChildProcess | undefined;

@@ -2,10 +2,22 @@
 
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
-type Message = { role: 'user' | 'buddy'; text: string };
+type PersonaId = 'buddy' | 'barista' | 'teacher';
+type Persona = { id: PersonaId; name: string; description: string; avatar: string };
+type Message = { role: 'user' | 'buddy'; text: string; speaker?: string; speakerAvatar?: string };
 type Status = 'ready' | 'recording' | 'waiting';
 type Complexity = 'simple' | 'complex';
-type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean; complexity: Complexity };
+type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean; complexity: Complexity; persona: PersonaId };
+
+const personas: Persona[] = [
+  { id: 'buddy', name: 'Buddy', description: 'друг-собеседник для повседневных тем', avatar: '/brand/bear.webp' },
+  { id: 'barista', name: 'Бариста', description: 'заказ в кафе', avatar: '/brand/barista.svg' },
+  { id: 'teacher', name: 'Преподаватель', description: 'отработка полезных фраз', avatar: '/brand/teacher.svg' },
+];
+
+function getPersona(id: PersonaId): Persona {
+  return personas.find((item) => item.id === id) ?? personas[0];
+}
 
 const maxHistoryMessages = 100;
 
@@ -25,7 +37,7 @@ const warmupQuestions = [
 ];
 
 function buildConversationMarkdown(items: Message[]): string {
-  const blocks = items.map((message) => `## ${message.role === 'user' ? 'Вы' : 'Buddy'}\n\n${message.text}\n`);
+  const blocks = items.map((message) => `## ${message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}\n\n${message.text}\n`);
   return `# Разговор с Buddy\n\n${blocks.join('\n')}`;
 }
 
@@ -37,6 +49,7 @@ export default function Home() {
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [topicIndex, setTopicIndex] = useState<number | null>(null);
   const [complexity, setComplexity] = useState<Complexity>('simple');
+  const [persona, setPersona] = useState<PersonaId>('buddy');
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -61,7 +74,7 @@ export default function Home() {
     setNotice(message);
   };
 
-  const sendTurn = async (audio: Blob, history: Message[] = messages, level: Complexity = complexity) => {
+  const sendTurn = async (audio: Blob, history: Message[] = messages, level: Complexity = complexity, personaId: PersonaId = persona) => {
     if (!audio.size) {
       setStatus('ready');
       setFailedTurn(null);
@@ -72,6 +85,7 @@ export default function Home() {
     form.append('audio', audio, 'turn.webm');
     form.append('history', JSON.stringify(history));
     form.append('complexity', level);
+    form.append('persona', personaId);
     setStatus('waiting');
     try {
       const response = await fetch('/v1/turns', { method: 'POST', body: form });
@@ -80,13 +94,14 @@ export default function Home() {
         throw new Error(retryableStatus ? 'temporary turn failure' : 'unusable recording');
       }
       const result = await response.json() as { transcript: string; reply: string };
-      setMessages((current) => [...current, { role: 'user', text: result.transcript }, { role: 'buddy', text: result.reply }]);
+      const speaker = getPersona(personaId);
+      setMessages((current) => [...current, { role: 'user', text: result.transcript }, { role: 'buddy', text: result.reply, speaker: speaker.name, speakerAvatar: speaker.avatar }]);
       setFailedTurn(null);
       setStatus('ready');
       setNotice('Реплика обработана.');
     } catch (error) {
       const retryable = !(error instanceof Error && error.message === 'unusable recording');
-      setFailedTurn({ audio, history: [...history], retryable, complexity: level });
+      setFailedTurn({ audio, history: [...history], retryable, complexity: level, persona: personaId });
       setStatus('ready');
       setNotice(retryable ? 'Не удалось отправить запись. Повторите отправку или запишите новую реплику.' : 'Не удалось разобрать запись. Запишите реплику заново.');
     }
@@ -139,11 +154,17 @@ export default function Home() {
     setComplexity(next);
   };
 
+  const changePersona = (next: PersonaId, event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 0) event.currentTarget.blur();
+    setPersona(next);
+  };
+
   const startNewConversation = () => {
     setMessages([]);
     setFailedTurn(null);
     setTopicIndex(null);
     setComplexity('simple');
+    setPersona('buddy');
     setNotice('Новый разговор начат.');
   };
 
@@ -226,6 +247,7 @@ export default function Home() {
   });
 
   const historyFull = messages.length >= maxHistoryMessages;
+  const activePersona = getPersona(persona);
 
   return <main className="shell">
     <header>
@@ -235,10 +257,14 @@ export default function Home() {
       </h1>
       <div className="header-actions"><div className="levels" role="group" aria-label="Сложность речи"><button type="button" className="level" aria-pressed={complexity === 'simple'} disabled={status !== 'ready'} onClick={(event) => changeComplexity('simple', event)}>Простой</button><button type="button" className="level" aria-pressed={complexity === 'complex'} disabled={status !== 'ready'} onClick={(event) => changeComplexity('complex', event)}>Сложный</button></div>{messages.length > 0 && <button type="button" className="export" aria-label="Скачать разговор в файл .md" onClick={exportConversation}>Скачать .md</button>}{historyFull && <button type="button" onClick={startNewConversation}>Новый разговор</button>}</div>
     </header>
-    <section className="conversation" aria-live="polite">
-      {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'user' ? 'Вы' : 'Buddy'}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : 'Скопировать ответ Buddy'} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
-      {status === 'waiting' && <p className="waiting">Ждём ответ Buddy…</p>}
+    <section className="persona-picker" role="group" aria-label="Собеседник">
+      {personas.map((item) => <button key={item.id} type="button" className="persona" aria-pressed={persona === item.id} disabled={status !== 'ready'} onClick={(event) => changePersona(item.id, event)}><img src={item.avatar} width="36" height="36" alt="" /><span className="persona-text"><span className="persona-name">{item.name}</span><span className="persona-desc">{item.description}</span></span></button>)}
     </section>
-    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
+    <section className="conversation" aria-live="polite">
+      <div className="current-persona"><img src={activePersona.avatar} width="40" height="40" alt="" /><span className="current-persona-text"><span className="current-persona-name">{activePersona.name}</span><span className="current-persona-desc">{activePersona.description}</span></span></div>
+      {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'buddy' && message.speakerAvatar && <img className="label-avatar" src={message.speakerAvatar} width="20" height="20" alt="" />}{message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : `Скопировать ответ ${message.speaker ?? 'Buddy'}`} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
+      {status === 'waiting' && <p className="waiting">Ждём ответ {activePersona.name}…</p>}
+    </section>
+    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
   </main>;
 }

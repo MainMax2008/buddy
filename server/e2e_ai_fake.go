@@ -12,11 +12,16 @@ import (
 	"sync"
 )
 
-const complexFakeReply = "That sounds wonderful — which everyday situations do you find most rewarding to talk about?"
+const (
+	complexFakeReply = "That sounds wonderful — which everyday situations do you find most rewarding to talk about?"
+	baristaFakeReply = "Welcome to the café! What would you like to order?"
+	teacherFakeReply = "Great! Let's practise that phrase together — try saying: 'I'd like a coffee, please.'"
+)
 
 type e2eFakeAI struct {
 	lastHistory   []DialogueMessage
 	lastLevel     string
+	lastPersona   string
 	mu            sync.Mutex
 	retryTest     bool
 	attempt       int
@@ -48,7 +53,7 @@ func (ai *e2eFakeAI) Transcribe(_ context.Context, audio []byte) (string, error)
 	return "I like to practice English", nil
 }
 
-func (ai *e2eFakeAI) Reply(_ context.Context, history []DialogueMessage, _, level string) (string, error) {
+func (ai *e2eFakeAI) Reply(_ context.Context, history []DialogueMessage, _, level, persona string) (string, error) {
 	ai.mu.Lock()
 	defer ai.mu.Unlock()
 	if ai.retryTest {
@@ -64,6 +69,13 @@ func (ai *e2eFakeAI) Reply(_ context.Context, history []DialogueMessage, _, leve
 	}
 	ai.lastHistory = append([]DialogueMessage(nil), history...)
 	ai.lastLevel = level
+	ai.lastPersona = persona
+	switch persona {
+	case personaBarista:
+		return baristaFakeReply, nil
+	case personaTeacher:
+		return teacherFakeReply, nil
+	}
 	if level == levelComplex {
 		return complexFakeReply, nil
 	}
@@ -86,6 +98,12 @@ func (ai *e2eFakeAI) turnLevel() string {
 	ai.mu.Lock()
 	defer ai.mu.Unlock()
 	return ai.lastLevel
+}
+
+func (ai *e2eFakeAI) turnPersona() string {
+	ai.mu.Lock()
+	defer ai.mu.Unlock()
+	return ai.lastPersona
 }
 
 func e2eAI() TurnAI {
