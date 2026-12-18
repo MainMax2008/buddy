@@ -296,6 +296,157 @@ async function waitDownload(app: ElectronApplication): Promise<void> {
   expect(result.ok, result.error).toBe(true);
 }
 
+type FakeMicRequest = { audio: unknown; exact: string | null; video: unknown };
+
+async function installFakeMicrophones(
+  page: Page,
+  options: { hiddenLabels?: boolean } = {},
+): Promise<void> {
+  await page.addInitScript((config) => {
+    type TestDevice = {
+      deviceId: string;
+      kind: string;
+      label: string;
+      groupId: string;
+    };
+    type MicRequest = { audio: unknown; exact: string | null; video: unknown };
+    const fullDevices: TestDevice[] = [
+      { deviceId: "built-in", kind: "audioinput", label: "Встроенный микрофон", groupId: "g1" },
+      { deviceId: "usb-headset", kind: "audioinput", label: "USB-гарнитура", groupId: "g2" },
+      { deviceId: "default", kind: "audioinput", label: "Default - Встроенный микрофон", groupId: "g1" },
+      { deviceId: "communications", kind: "audioinput", label: "Communications - USB-гарнитура", groupId: "g2" },
+      { deviceId: "speakers", kind: "audiooutput", label: "Динамики", groupId: "g3" },
+      { deviceId: "camera", kind: "videoinput", label: "Камера", groupId: "g4" },
+    ];
+    let labelsVisible = !config.hiddenLabels;
+    let devices = fullDevices.map((device) => ({ ...device }));
+    let throwOnNextExplicit: string | null = null;
+    const requests: MicRequest[] = [];
+    const target = new EventTarget();
+    const originalGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+
+    const createToneStream = (amplitude: number): MediaStream => {
+      const context = new AudioContext();
+      void context.resume().catch(() => {});
+      const oscillator = context.createOscillator();
+      oscillator.frequency.value = 440;
+      const gain = context.createGain();
+      gain.gain.value = amplitude;
+      const destination = context.createMediaStreamDestination();
+      oscillator.connect(gain);
+      gain.connect(destination);
+      oscillator.start();
+      const stream = destination.stream;
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try { oscillator.stop(); } catch { /* already stopped */ }
+        try { oscillator.disconnect(); } catch { /* already disconnected */ }
+        try { gain.disconnect(); } catch { /* already disconnected */ }
+        stream.getTracks().forEach((track) => track.removeEventListener("ended", close));
+        void context.close().catch(() => {});
+      };
+      stream.getTracks().forEach((track) => {
+        track.addEventListener("ended", close);
+        const originalStop = track.stop.bind(track);
+        track.stop = () => {
+          originalStop();
+          close();
+        };
+      });
+      return stream;
+    };
+
+    const api = {
+      requests,
+      get throwOnNextExplicit() {
+        return throwOnNextExplicit;
+      },
+      set throwOnNextExplicit(value: string | null) {
+        throwOnNextExplicit = value;
+      },
+      removeDevice(deviceId: string) {
+        devices = devices.filter((device) => device.deviceId !== deviceId);
+        target.dispatchEvent(new Event("devicechange"));
+      },
+    };
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      configurable: true,
+      value: {
+        enumerateDevices: async () => devices.map((device) => ({
+          ...device,
+          label: labelsVisible ? device.label : "",
+        })),
+        getUserMedia: async (constraints: MediaStreamConstraints) => {
+          const audio = constraints?.audio;
+          let exact: string | null = null;
+          if (audio && typeof audio === "object" && "deviceId" in audio) {
+            const deviceConstraint = (audio as { deviceId?: unknown }).deviceId;
+            if (typeof deviceConstraint === "string") exact = deviceConstraint;
+            else if (deviceConstraint && typeof deviceConstraint === "object") {
+              const values = deviceConstraint as { exact?: unknown; ideal?: unknown };
+              if (typeof values.exact === "string") exact = values.exact;
+              else if (typeof values.ideal === "string") exact = values.ideal;
+            }
+          }
+          requests.push({ audio: constraints?.audio ?? null, exact, video: constraints?.video ?? null });
+          if (exact && throwOnNextExplicit) {
+            const errorName = throwOnNextExplicit;
+            throwOnNextExplicit = null;
+            throw new DOMException("fake device error", errorName);
+          }
+          if (exact) {
+            labelsVisible = true;
+            return createToneStream(exact === "usb-headset" ? 0.35 : 0.04);
+          }
+          const stream = await originalGetUserMedia(constraints);
+          labelsVisible = true;
+          return stream;
+        },
+        addEventListener: target.addEventListener.bind(target),
+        removeEventListener: target.removeEventListener.bind(target),
+        dispatchEvent: target.dispatchEvent.bind(target),
+      },
+    });
+    (window as unknown as {
+      __buddyMicTest?: {
+        requests: MicRequest[];
+        throwOnNextExplicit: string | null;
+        removeDevice: (deviceId: string) => void;
+      };
+    }).__buddyMicTest = api;
+  }, options);
+}
+
+async function micRequests(page: Page): Promise<FakeMicRequest[]> {
+  return page.evaluate(() => {
+    const api = (window as unknown as {
+      __buddyMicTest?: { requests: FakeMicRequest[] };
+    }).__buddyMicTest;
+    return api?.requests ?? [];
+  });
+}
+
+async function removeFakeDevice(page: Page, deviceId: string): Promise<void> {
+  await page.evaluate((id) => {
+    const api = (window as unknown as {
+      __buddyMicTest?: { removeDevice: (value: string) => void };
+    }).__buddyMicTest;
+    api?.removeDevice(id);
+  }, deviceId);
+}
+
+async function failNextExplicitGetUserMedia(page: Page, errorName = "OverconstrainedError"): Promise<void> {
+  await page.evaluate((name) => {
+    const api = (window as unknown as {
+      __buddyMicTest?: { throwOnNextExplicit: string | null };
+    }).__buddyMicTest;
+    if (api) api.throwOnNextExplicit = name;
+  }, errorName);
+}
+
 test("[SD-001][SD-002][SD-005] sends one voice turn after Space keyup through Go", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
   let server: ChildProcess | undefined;
@@ -1660,6 +1811,282 @@ test("[SD-023] resets the microphone meter after recording ends", async () => {
       await closeBuddy(errorApp, "SD-023-error");
     }
   } finally {
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-024] lists microphones and keeps the selection without clearing history", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+    await installFakeMicrophones(page, { hiddenLabels: true });
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns")) posts += 1;
+    });
+    const select = page.locator('select.mic[aria-label="Микрофон"]');
+    await expect(select).toBeEnabled();
+    await expect(select.locator("option")).toHaveCount(3);
+    expect(await select.locator("option").allInnerTexts()).toEqual([
+      "По умолчанию",
+      "Микрофон 1",
+      "Микрофон 2",
+    ]);
+    await expect(select).toHaveValue("");
+    const fallbackOptions = (await select.locator("option").allInnerTexts()).join(" ");
+    expect(fallbackOptions).not.toContain("built-in");
+    expect(fallbackOptions).not.toContain("usb-headset");
+    expect(fallbackOptions).not.toContain("Default -");
+    expect(fallbackOptions).not.toContain("Communications -");
+
+    // A successful getUserMedia fills real labels without blocking the recording.
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await page.keyboard.up("Space");
+    await firstResponse;
+    await expect(page.getByText("I like to practice English", { exact: true })).toBeVisible();
+    expect(posts).toBe(1);
+    await expect
+      .poll(async () => (await select.locator("option").allInnerTexts()).join("|"))
+      .toBe("По умолчанию|Встроенный микрофон|USB-гарнитура");
+    expect(await select.locator("option").allInnerTexts()).toHaveLength(3);
+
+    // Switching the microphone keeps the conversation and sends no new turn.
+    await select.selectOption("usb-headset");
+    await expect(select).toHaveValue("usb-headset");
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(posts).toBe(1);
+    const messages = await page.locator(".message").allInnerTexts();
+    expect(messages[0]).toContain("I like to practice English");
+    expect(messages[1]).toContain("That sounds great!");
+  } finally {
+    await closeBuddy(app, "SD-024");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-025] uses the selected microphone for the meter and the next recording", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+    await installFakeMicrophones(page);
+    await page.reload();
+
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() !== "POST" || !request.url().endsWith("/v1/turns")) return;
+      posts.push(request.method());
+    });
+    const select = page.locator('select.mic[aria-label="Микрофон"]');
+    await expect(select.locator("option")).toHaveCount(3);
+    const meterElement = meter(page);
+
+    await select.selectOption("built-in");
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect.poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+      timeout: 5_000,
+    }).toBeGreaterThan(10);
+    const builtInPeak = await sampleMeterPeak(page, 800);
+    expect(posts).toHaveLength(0);
+    await page.keyboard.up("Space");
+    await firstResponse;
+    expect(posts).toHaveLength(1);
+
+    await select.selectOption("usb-headset");
+    await page.locator(".conversation").click();
+    const secondResponse = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect.poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+      timeout: 5_000,
+    }).toBeGreaterThan(10);
+    const usbPeak = await sampleMeterPeak(page, 800);
+    expect(posts).toHaveLength(1);
+    await page.keyboard.up("Space");
+    await secondResponse;
+    expect(posts).toHaveLength(2);
+
+    expect(builtInPeak).toBeGreaterThan(0);
+    expect(usbPeak).toBeGreaterThan(builtInPeak + 15);
+    expect([builtInPeak, usbPeak].filter((value) => value === 100)).toHaveLength(0);
+    const requests = await micRequests(page);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({ exact: "built-in", video: false });
+    expect(requests[1]).toMatchObject({ exact: "usb-headset", video: false });
+    await expect(page.getByText("I like to practice English", { exact: true })).toHaveCount(2);
+  } finally {
+    await closeBuddy(app, "SD-025");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("handles microphone changes, removals and fallback without breaking recording", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await installFakeMicrophones(page);
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns")) posts += 1;
+    });
+    const select = page.locator('select.mic[aria-label="Микрофон"]');
+    const meterElement = meter(page);
+
+    // (a) The selected device disappears before recording: reset, notice, then record.
+    await expect(select.locator("option")).toHaveCount(3);
+    await select.selectOption("usb-headset");
+    await removeFakeDevice(page, "usb-headset");
+    await expect(select).toHaveValue("");
+    await expect(
+      page.getByText("Выбранный микрофон недоступен. Выбран микрофон по умолчанию.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator(".message")).toHaveCount(0);
+    await page.locator(".conversation").click();
+    const responseA = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await page.keyboard.up("Space");
+    await responseA;
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(posts).toBe(1);
+
+    // (b) An unused device disappears during recording: recording continues.
+    await page.reload();
+    await expect(select.locator("option")).toHaveCount(3);
+    await select.selectOption("usb-headset");
+    await page.locator(".conversation").click();
+    const beforeB = posts;
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect.poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+      timeout: 5_000,
+    }).toBeGreaterThan(10);
+    await removeFakeDevice(page, "built-in");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect(meterElement).toHaveAttribute("data-state", "recording");
+    expect(posts).toBe(beforeB);
+    const responseB = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.up("Space");
+    await responseB;
+    expect(posts).toBe(beforeB + 1);
+
+    // (c) The active explicit device disappears during recording: cancel and reset.
+    await page.reload();
+    await expect(select.locator("option")).toHaveCount(3);
+    await select.selectOption("usb-headset");
+    await page.locator(".conversation").click();
+    const beforeC = posts;
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect.poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+      timeout: 5_000,
+    }).toBeGreaterThan(10);
+    await removeFakeDevice(page, "usb-headset");
+    await expect(page.getByRole("button", { name: "Записать" })).toBeVisible();
+    await expect(
+      page.getByText("Выбранный микрофон отключён. Запись отменена. Выбран микрофон по умолчанию.", { exact: true }),
+    ).toBeVisible();
+    await expect(meterElement).toHaveAttribute("data-state", "idle");
+    await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+    await expect(select).toHaveValue("");
+    await page.keyboard.up("Space");
+    expect(posts).toBe(beforeC);
+    await page.locator(".conversation").click();
+    const responseC = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await page.keyboard.up("Space");
+    await responseC;
+    expect(posts).toBe(beforeC + 1);
+
+    // (d) OverconstrainedError falls back once to the default microphone.
+    await page.reload();
+    await expect(select.locator("option")).toHaveCount(3);
+    await select.selectOption("usb-headset");
+    await failNextExplicitGetUserMedia(page, "OverconstrainedError");
+    await page.locator(".conversation").click();
+    const beforeD = posts;
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await expect(
+      page.getByText("Выбранный микрофон недоступен. Используется микрофон по умолчанию.", { exact: true }),
+    ).toBeVisible();
+    await expect(select).toHaveValue("");
+    expect(posts).toBe(beforeD);
+    const fallbackRequests = await micRequests(page);
+    expect(fallbackRequests).toHaveLength(2);
+    expect(fallbackRequests[0]).toMatchObject({ exact: "usb-headset", video: false });
+    expect(fallbackRequests[0].audio).toMatchObject({ deviceId: { exact: "usb-headset" } });
+    expect(fallbackRequests[1]).toEqual({ audio: true, exact: null, video: false });
+    const responseD = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.up("Space");
+    await responseD;
+    expect(posts).toBe(beforeD + 1);
+
+    // (e) Space on a focused select does not record; mouse selection blurs it.
+    await page.reload();
+    await expect(select.locator("option")).toHaveCount(3);
+    await select.focus();
+    await page.keyboard.down("Space");
+    await page.waitForTimeout(200);
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toHaveCount(0);
+    await page.keyboard.up("Space");
+    await page.keyboard.press("Escape");
+    await select.dispatchEvent("pointerdown");
+    await select.selectOption("usb-headset");
+    await expect(select).toHaveValue("usb-headset");
+    expect(await page.evaluate(() => document.activeElement?.tagName ?? "")).not.toBe("SELECT");
+    const beforeE = posts;
+    const responseE = page.waitForResponse(
+      (response) => response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(page.getByRole("button", { name: "Остановить и отправить" })).toBeVisible();
+    await page.keyboard.up("Space");
+    await responseE;
+    expect(posts).toBe(beforeE + 1);
+  } finally {
+    await closeBuddy(app, "microphone-resilience");
     await stopProcess(server);
     await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

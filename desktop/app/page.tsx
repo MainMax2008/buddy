@@ -8,6 +8,7 @@ type Message = { role: 'user' | 'buddy'; text: string; speaker?: string; speaker
 type Status = 'ready' | 'recording' | 'waiting';
 type Complexity = 'simple' | 'complex';
 type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean; complexity: Complexity; persona: PersonaId };
+type AudioInput = { id: string; label: string };
 
 const personas: Persona[] = [
   { id: 'buddy', name: 'Buddy', description: 'друг-собеседник для повседневных тем', avatar: '/brand/bear.webp' },
@@ -20,6 +21,19 @@ function getPersona(id: PersonaId): Persona {
 }
 
 const maxHistoryMessages = 100;
+
+function normalizeAudioInputs(devices: MediaDeviceInfo[]): AudioInput[] {
+  const seen = new Set<string>();
+  const inputs: AudioInput[] = [];
+  for (const device of devices) {
+    if (device.kind !== 'audioinput') continue;
+    const id = device.deviceId?.trim();
+    if (!id || id === 'default' || id === 'communications' || seen.has(id)) continue;
+    seen.add(id);
+    inputs.push({ id, label: device.label?.trim() || `Микрофон ${inputs.length + 1}` });
+  }
+  return inputs;
+}
 
 const warmupQuestions = [
   'What did you enjoy most about today?',
@@ -50,6 +64,8 @@ export default function Home() {
   const [topicIndex, setTopicIndex] = useState<number | null>(null);
   const [complexity, setComplexity] = useState<Complexity>('simple');
   const [persona, setPersona] = useState<PersonaId>('buddy');
+  const [audioInputs, setAudioInputs] = useState<AudioInput[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState('');
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -60,6 +76,15 @@ export default function Home() {
   const meterRef = useRef<HTMLDivElement | null>(null);
   const meterFillRef = useRef<HTMLDivElement | null>(null);
   const meterState = useRef<{ token: number; frame: number | null; cleanup: (() => void) | null; level: number; lastFrame: number; lastPublish: number }>({ token: 0, frame: null, cleanup: null, level: 0, lastFrame: 0, lastPublish: 0 });
+  const selectedDeviceIdRef = useRef('');
+  const activeRecordingDeviceIdRef = useRef('');
+  const pointerSelecting = useRef(false);
+  const statusRef = useRef<Status>('ready');
+  const mountedRef = useRef(true);
+  const updateStatus = (next: Status) => {
+    statusRef.current = next;
+    setStatus(next);
+  };
 
   const resetMeterDom = (state: 'idle' | 'recording' = 'idle') => {
     if (meterFillRef.current) meterFillRef.current.style.transform = 'scaleX(0)';
@@ -206,17 +231,47 @@ export default function Home() {
     sessionToken.current += 1;
     pendingStart.current = null;
     cancelled.current = true;
+    activeRecordingDeviceIdRef.current = '';
     const activeRecorder = recorder.current;
     if (activeRecorder?.state === 'recording') activeRecorder.stop();
     activeRecorder?.stream.getTracks().forEach((track) => track.stop());
     recorder.current = null;
-    setStatus('ready');
+    updateStatus('ready');
     setNotice(message);
+  };
+
+  const refreshAudioInputs = async () => {
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices || typeof mediaDevices.enumerateDevices !== 'function') {
+      if (mountedRef.current) setAudioInputs([]);
+      return;
+    }
+    let devices: MediaDeviceInfo[];
+    try {
+      devices = await mediaDevices.enumerateDevices();
+    } catch {
+      return;
+    }
+    if (!mountedRef.current) return;
+    const inputs = normalizeAudioInputs(devices);
+    setAudioInputs(inputs);
+    const current = selectedDeviceIdRef.current;
+    if (!current || inputs.some((input) => input.id === current)) return;
+    if (statusRef.current === 'recording') {
+      if (activeRecordingDeviceIdRef.current !== current) return;
+      selectedDeviceIdRef.current = '';
+      setSelectedDeviceId('');
+      cancelRecording('Выбранный микрофон отключён. Запись отменена. Выбран микрофон по умолчанию.');
+      return;
+    }
+    selectedDeviceIdRef.current = '';
+    setSelectedDeviceId('');
+    setNotice('Выбранный микрофон недоступен. Выбран микрофон по умолчанию.');
   };
 
   const sendTurn = async (audio: Blob, history: Message[] = messages, level: Complexity = complexity, personaId: PersonaId = persona) => {
     if (!audio.size) {
-      setStatus('ready');
+      updateStatus('ready');
       setFailedTurn(null);
       setNotice('Не удалось записать звук. Попробуйте ещё раз.');
       return;
@@ -226,7 +281,7 @@ export default function Home() {
     form.append('history', JSON.stringify(history));
     form.append('complexity', level);
     form.append('persona', personaId);
-    setStatus('waiting');
+    updateStatus('waiting');
     try {
       const response = await fetch('/v1/turns', { method: 'POST', body: form });
       if (!response.ok) {
@@ -237,12 +292,12 @@ export default function Home() {
       const speaker = getPersona(personaId);
       setMessages((current) => [...current, { role: 'user', text: result.transcript }, { role: 'buddy', text: result.reply, speaker: speaker.name, speakerAvatar: speaker.avatar }]);
       setFailedTurn(null);
-      setStatus('ready');
+      updateStatus('ready');
       setNotice('Реплика обработана.');
     } catch (error) {
       const retryable = !(error instanceof Error && error.message === 'unusable recording');
       setFailedTurn({ audio, history: [...history], retryable, complexity: level, persona: personaId });
-      setStatus('ready');
+      updateStatus('ready');
       setNotice(retryable ? 'Не удалось отправить запись. Повторите отправку или запишите новую реплику.' : 'Не удалось разобрать запись. Запишите реплику заново.');
     }
   };
@@ -317,8 +372,24 @@ export default function Home() {
     cancelled.current = false;
     pendingStart.current = { token, fromSpace };
     let stream: MediaStream | null = null;
+    let requestedDeviceId = selectedDeviceIdRef.current;
+    let fallbackNotice: string | null = null;
+    activeRecordingDeviceIdRef.current = '';
+    const requestStream = (deviceId: string) => deviceId
+      ? navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } }, video: false })
+      : navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      try {
+        stream = await requestStream(requestedDeviceId);
+      } catch (error) {
+        const name = error && typeof error === 'object' && 'name' in error ? String((error as { name?: unknown }).name) : '';
+        if (!requestedDeviceId || (name !== 'OverconstrainedError' && name !== 'NotFoundError')) throw error;
+        requestedDeviceId = '';
+        selectedDeviceIdRef.current = '';
+        setSelectedDeviceId('');
+        fallbackNotice = 'Выбранный микрофон недоступен. Используется микрофон по умолчанию.';
+        stream = await requestStream('');
+      }
       if (pendingStart.current?.token !== token || (fromSpace && !spaceHeld.current)) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -326,17 +397,20 @@ export default function Home() {
       pendingStart.current = null;
       const activeStream = stream;
       const mediaRecorder = new MediaRecorder(activeStream);
+      activeRecordingDeviceIdRef.current = requestedDeviceId;
       chunks.current = [];
       mediaRecorder.ondataavailable = (event) => { if (event.data.size) chunks.current.push(event.data); };
       mediaRecorder.onerror = () => {
         stopMeter();
+        activeRecordingDeviceIdRef.current = '';
         activeStream.getTracks().forEach((track) => track.stop());
         recorder.current = null;
-        setStatus('ready');
+        updateStatus('ready');
         setNotice('Запись прервалась. Попробуйте ещё раз.');
       };
       mediaRecorder.onstop = () => {
         stopMeter();
+        activeRecordingDeviceIdRef.current = '';
         activeStream.getTracks().forEach((track) => track.stop());
         recorder.current = null;
         if (cancelled.current) return;
@@ -346,16 +420,44 @@ export default function Home() {
       recorder.current = mediaRecorder;
       startMeter(activeStream);
       mediaRecorder.start();
-      setStatus('recording');
-      setNotice('Идёт запись. Отпустите пробел или нажмите «Остановить и отправить».');
+      updateStatus('recording');
+      setNotice(fallbackNotice ?? 'Идёт запись. Отпустите пробел или нажмите «Остановить и отправить».');
+      void refreshAudioInputs();
     } catch {
       stopMeter();
       pendingStart.current = null;
+      activeRecordingDeviceIdRef.current = '';
       stream?.getTracks().forEach((track) => track.stop());
-      setStatus('ready');
+      updateStatus('ready');
       setNotice('Не удалось включить микрофон. Разрешите Buddy доступ: Системные настройки macOS → Конфиденциальность и безопасность → Микрофон.');
     }
   };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshAudioInputs();
+    const mediaDevices = navigator.mediaDevices;
+    const onDeviceChange = () => { void refreshAudioInputs(); };
+    let subscribed = false;
+    if (mediaDevices && typeof mediaDevices.addEventListener === 'function') {
+      try {
+        mediaDevices.addEventListener('devicechange', onDeviceChange);
+        subscribed = true;
+      } catch {
+        subscribed = false;
+      }
+    }
+    return () => {
+      mountedRef.current = false;
+      if (subscribed && mediaDevices && typeof mediaDevices.removeEventListener === 'function') {
+        try {
+          mediaDevices.removeEventListener('devicechange', onDeviceChange);
+        } catch {
+          /* The test double may not support removal. */
+        }
+      }
+    };
+  }, []);
 
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current);
@@ -370,7 +472,7 @@ export default function Home() {
 
   useEffect(() => {
     const down = (event: KeyboardEvent) => {
-      if (event.code !== 'Space' || event.repeat || spaceHeld.current || (event.target as HTMLElement)?.matches('button, input, textarea')) return;
+      if (event.code !== 'Space' || event.repeat || spaceHeld.current || (event.target as HTMLElement)?.matches('button, input, textarea, select')) return;
       event.preventDefault(); spaceHeld.current = true; void startRecording(true);
     };
     const up = (event: KeyboardEvent) => {
@@ -413,6 +515,6 @@ export default function Home() {
       {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'buddy' && message.speakerAvatar && <img className="label-avatar" src={message.speakerAvatar} width="20" height="20" alt="" />}{message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : `Скопировать ответ ${message.speaker ?? 'Buddy'}`} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
       {status === 'waiting' && <p className="waiting">Ждём ответ {activePersona.name}…</p>}
     </section>
-    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button><div ref={meterRef} className="meter" role="meter" aria-label="Уровень микрофона" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} data-state="idle" data-level="0"><div ref={meterFillRef} className="meter-fill" aria-hidden="true" /></div>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
+    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button><div ref={meterRef} className="meter" role="meter" aria-label="Уровень микрофона" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} data-state="idle" data-level="0"><div ref={meterFillRef} className="meter-fill" aria-hidden="true" /></div><span className="mic-picker"><select className="mic" aria-label="Микрофон" value={selectedDeviceId} disabled={status !== 'ready' || audioInputs.length === 0} onPointerDown={() => { pointerSelecting.current = true; }} onKeyDown={() => { pointerSelecting.current = false; }} onBlur={() => { pointerSelecting.current = false; }} onChange={(event) => { const next = event.currentTarget.value; selectedDeviceIdRef.current = next; setSelectedDeviceId(next); if (pointerSelecting.current) { pointerSelecting.current = false; event.currentTarget.blur(); } }}><option value="">По умолчанию</option>{audioInputs.map((input) => <option key={input.id} value={input.id}>{input.label}</option>)}</select></span>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
   </main>;
 }
