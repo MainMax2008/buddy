@@ -38,9 +38,13 @@ async function closeBuddy(
 }
 
 function electronExecutable(): string {
-  return process.platform === "darwin"
-    ? join(electronDir, "dist", "Electron.app", "Contents", "MacOS", "Electron")
-    : join(electronDir, "dist", "electron");
+  if (process.platform === "darwin")
+    return join(electronDir, "dist", "Electron.app", "Contents", "MacOS", "Electron");
+  return join(
+    electronDir,
+    "dist",
+    process.platform === "win32" ? "electron.exe" : "electron",
+  );
 }
 
 async function portIsFree(): Promise<boolean> {
@@ -86,7 +90,10 @@ async function stopProcess(child: ChildProcess | undefined): Promise<void> {
 async function startGo(scratch: string): Promise<ChildProcess> {
   if (!(await portIsFree()))
     throw new Error("127.0.0.1:8080 is already in use");
-  const binary = join(scratch, "buddy-server");
+  const binary = join(
+    scratch,
+    process.platform === "win32" ? "buddy-server.exe" : "buddy-server",
+  );
   execFileSync("go", ["build", "-tags", "e2e", "-o", binary, "."], {
     cwd: join(root, "server"),
     stdio: "pipe",
@@ -122,11 +129,13 @@ async function launchBuddy(userDataDir: string): Promise<ElectronApplication> {
       ? { recordVideo: { dir: videoDir, size: { width: 1280, height: 720 } } }
       : {}),
   });
-  const args = app.process().spawnargs;
+  // On Windows Playwright starts Electron through cmd.exe, so spawnargs hold the
+  // wrapper's arguments; join them to check the actual Electron command line.
+  const args = app.process().spawnargs.join(" ");
   expect(args, "Electron must run with sandbox enabled").toContain(
     "--enable-sandbox",
   );
-  expect(args.join(" ")).not.toMatch(/--(?:no|disable)-sandbox/);
+  expect(args).not.toMatch(/--(?:no|disable)-sandbox/);
   await demoPause();
   return app;
 }
@@ -175,7 +184,7 @@ test("[SD-001][SD-002][SD-005] sends one voice turn after Space keyup through Go
   } finally {
     await closeBuddy(app, "SD-001-SD-002-SD-005");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -237,7 +246,7 @@ test("[SD-006] sends ordered history on the second voice turn", async () => {
   } finally {
     await closeBuddy(app, "SD-006");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -266,7 +275,7 @@ test("[SD-003] sends a non-empty recording from the screen button", async () => 
   } finally {
     await closeBuddy(app, "SD-003");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -313,7 +322,7 @@ test("[SD-004] rejects no-byte recording without POST", async () => {
   } finally {
     await closeBuddy(app, "SD-004");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -355,7 +364,7 @@ test("[SD-007] retries the same failed turn without duplicating history", async 
     delete process.env.BUDDY_E2E_RETRY_SECOND;
     await closeBuddy(app, "SD-007");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -386,7 +395,61 @@ test("[SD-008] offers a new recording for an empty transcript", async () => {
     delete process.env.BUDDY_E2E_EMPTY_TRANSCRIPT;
     await closeBuddy(app, "SD-008");
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-009][SD-010] copies only the selected message text", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+    await page.locator(".conversation").click();
+    const response = page.waitForResponse(
+      (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await response;
+    await expect(page.getByText("I like to practice English", { exact: true })).toBeVisible();
+    await expect(page.getByText("That sounds great!", { exact: true })).toBeVisible();
+
+    const readClipboard = () =>
+      app!.evaluate(({ clipboard }) => clipboard.readText());
+    await app.evaluate(({ clipboard }) => clipboard.clear());
+    expect(await readClipboard()).toBe("");
+
+    // Mouse click copies the user's transcript and releases focus to push-to-talk.
+    const userCopy = page
+      .locator(".message.user")
+      .getByRole("button", { name: "Скопировать реплику" });
+    await userCopy.click();
+    await expect(userCopy).toHaveText("Скопировано");
+    expect(await readClipboard()).toBe("I like to practice English");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("copy");
+
+    // Keyboard activation copies without stealing the Space key from the button.
+    const buddyCopy = page.getByRole("button", { name: "Скопировать ответ Buddy" });
+    await buddyCopy.focus();
+    await page.keyboard.press("Enter");
+    await expect(buddyCopy).toHaveText("Скопировано");
+    expect(await readClipboard()).toBe("That sounds great!");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).toContain("copy");
+  } finally {
+    await closeBuddy(app, "SD-009-SD-010");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 
@@ -416,6 +479,6 @@ test("denial and early keyup leave recording inactive", async () => {
   } finally {
     if (app) await app.close();
     await stopProcess(server);
-    await rm(scratch, { recursive: true, force: true });
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });

@@ -9,7 +9,12 @@ header { flex-wrap: wrap; }
 .conversation { flex: 1; padding: 42px 8px; overflow-y: auto; }
 .empty, .waiting { color: #77736a; text-align: center; margin-top: 20vh; }
 .message { max-width: 720px; margin: 0 auto 28px; }
+.message-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; }
 .label { color: #3e5b4b; font-size: 13px; font-weight: 700; margin-bottom: 7px; }
+.message-head .label { margin-bottom: 0; }
+.copy { padding: 4px 10px; border-radius: 6px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 12px; font-weight: 650; min-width: 96px; }
+.copy:hover { background: #e9efe9; }
+.copy:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .message p { margin: 0; font-size: 19px; line-height: 1.5; }
 .message.buddy { padding-left: 28px; }
 footer { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; border-top: 1px solid #dedbd2; padding-top: 20px; }

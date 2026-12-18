@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
 type Message = { role: 'user' | 'buddy'; text: string };
 type Status = 'ready' | 'recording' | 'waiting';
@@ -13,6 +13,8 @@ export default function Home() {
   const [status, setStatus] = useState<Status>('ready');
   const [notice, setNotice] = useState('Перед первой отправкой запись и текст диалога будут переданы в Groq для обработки.');
   const [failedTurn, setFailedTurn] = useState<FailedTurn | null>(null);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const spaceHeld = useRef(false);
@@ -66,6 +68,24 @@ export default function Home() {
     }
   };
 
+  const copyMessage = async (text: string, index: number, event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 0) event.currentTarget.blur();
+    try {
+      await navigator.clipboard.writeText(text);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      setCopiedIndex(index);
+      copyTimer.current = setTimeout(() => {
+        copyTimer.current = null;
+        setCopiedIndex(null);
+      }, 2000);
+    } catch {
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = null;
+      setCopiedIndex(null);
+      setNotice('Не удалось скопировать реплику.');
+    }
+  };
+
   const startNewConversation = () => {
     setMessages([]);
     setFailedTurn(null);
@@ -114,6 +134,10 @@ export default function Home() {
     }
   };
 
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
+
   useEffect(() => {
     void fetch('/healthz').then((response) => {
       if (!response.ok) throw new Error('health check failed');
@@ -157,7 +181,7 @@ export default function Home() {
       {historyFull && <button onClick={startNewConversation}>Новый разговор</button>}
     </header>
     <section className="conversation" aria-live="polite">
-      {messages.length === 0 ? <p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="label">{message.role === 'user' ? 'Вы' : 'Buddy'}</div><p lang="en">{message.text}</p></article>)}
+      {messages.length === 0 ? <p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'user' ? 'Вы' : 'Buddy'}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : 'Скопировать ответ Buddy'} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
       {status === 'waiting' && <p className="waiting">Ждём ответ Buddy…</p>}
     </section>
     <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
