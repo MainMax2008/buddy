@@ -447,6 +447,214 @@ async function failNextExplicitGetUserMedia(page: Page, errorName = "Overconstra
   }, errorName);
 }
 
+type FakeSpeechState = {
+  utterances: { id: number; text: string; lang: string }[];
+  speakCalls: number;
+  cancelCalls: number;
+  events: string[];
+};
+
+type FakeSpeechWindow = {
+  __buddySpeechTest?: {
+    utterances: { id: number; text: string; lang: string }[];
+    speakCalls: number;
+    cancelCalls: number;
+    events: string[];
+    throwOnSpeak: boolean;
+    errorOnSpeak: string | null;
+    finish: () => void;
+    fail: (code?: string) => void;
+    fireStaleEnd: (index: number) => void;
+    fireStaleError: (index: number, code?: string) => void;
+  };
+};
+
+async function installFakeSpeech(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    class FakeUtterance {
+      text: string;
+      lang = "";
+      onstart: (() => void) | null = null;
+      onend: (() => void) | null = null;
+      onerror: ((event: { error?: string }) => void) | null = null;
+      constructor(text = "") {
+        this.text = text;
+      }
+    }
+
+    const events: string[] = [];
+    const utterances: { id: number; text: string; lang: string }[] = [];
+    const handlerSnapshots: {
+      onend: (() => void) | null;
+      onerror: ((event: { error?: string }) => void) | null;
+    }[] = [];
+    let active: FakeUtterance | null = null;
+    let nextId = 0;
+    const api = {
+      utterances,
+      speakCalls: 0,
+      cancelCalls: 0,
+      events,
+      throwOnSpeak: false,
+      errorOnSpeak: null as string | null,
+      finish() {
+        const current = active;
+        if (!current) return;
+        active = null;
+        current.onend?.();
+      },
+      fail(code = "synthesis-failed") {
+        const current = active;
+        if (!current) return;
+        active = null;
+        current.onerror?.({ error: code });
+      },
+      fireStaleEnd(index: number) {
+        handlerSnapshots[index]?.onend?.();
+      },
+      fireStaleError(index: number, code = "synthesis-failed") {
+        handlerSnapshots[index]?.onerror?.({ error: code });
+      },
+    };
+    const synthesis = {
+      get speaking() {
+        return active !== null;
+      },
+      get pending() {
+        return false;
+      },
+      getVoices: () => [],
+      speak(utterance: FakeUtterance) {
+        api.speakCalls += 1;
+        events.push(`speak:${utterance.text}`);
+        if (api.throwOnSpeak) {
+          events.push("speak:throw");
+          throw new Error("fake speak failure");
+        }
+        const id = ++nextId;
+        utterances.push({
+          id,
+          text: String(utterance.text),
+          lang: String(utterance.lang),
+        });
+        handlerSnapshots.push({
+          onend: utterance.onend,
+          onerror: utterance.onerror,
+        });
+        active = utterance;
+        if (api.errorOnSpeak) {
+          const code = api.errorOnSpeak;
+          api.errorOnSpeak = null;
+          active = null;
+          utterance.onerror?.({ error: code });
+        }
+      },
+      cancel() {
+        api.cancelCalls += 1;
+        events.push("cancel");
+        active = null;
+      },
+      pause() {},
+      resume() {},
+    };
+
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: synthesis,
+    });
+    Object.defineProperty(window, "SpeechSynthesisUtterance", {
+      configurable: true,
+      value: FakeUtterance,
+    });
+
+    const mediaDevices = navigator.mediaDevices;
+    if (mediaDevices && typeof mediaDevices.getUserMedia === "function") {
+      const originalGetUserMedia = mediaDevices.getUserMedia.bind(mediaDevices);
+      mediaDevices.getUserMedia = async (constraints?: MediaStreamConstraints) => {
+        events.push("getUserMedia");
+        return originalGetUserMedia(constraints);
+      };
+    }
+
+    (window as unknown as {
+      __buddySpeechTest?: typeof api;
+    }).__buddySpeechTest = api;
+  });
+}
+
+async function speechState(page: Page): Promise<FakeSpeechState> {
+  return page.evaluate(() => {
+    const api = (window as unknown as FakeSpeechWindow).__buddySpeechTest;
+    return api
+      ? {
+          utterances: api.utterances,
+          speakCalls: api.speakCalls,
+          cancelCalls: api.cancelCalls,
+          events: [...api.events],
+        }
+      : { utterances: [], speakCalls: 0, cancelCalls: 0, events: [] };
+  });
+}
+
+async function configureSpeech(
+  page: Page,
+  options: { throwOnSpeak?: boolean; errorOnSpeak?: string | null },
+): Promise<void> {
+  await page.evaluate((config) => {
+    const api = (window as unknown as FakeSpeechWindow).__buddySpeechTest;
+    if (!api) return;
+    if (config.throwOnSpeak !== undefined)
+      api.throwOnSpeak = config.throwOnSpeak;
+    if (config.errorOnSpeak !== undefined)
+      api.errorOnSpeak = config.errorOnSpeak;
+  }, options);
+}
+
+async function finishSpeech(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    (window as unknown as FakeSpeechWindow).__buddySpeechTest?.finish();
+  });
+}
+
+async function failSpeech(page: Page, code: string): Promise<void> {
+  await page.evaluate((errorCode) => {
+    (window as unknown as FakeSpeechWindow).__buddySpeechTest?.fail(errorCode);
+  }, code);
+}
+
+async function fireStaleSpeechEnd(page: Page, index: number): Promise<void> {
+  await page.evaluate((utteranceIndex) => {
+    (window as unknown as FakeSpeechWindow).__buddySpeechTest?.fireStaleEnd(
+      utteranceIndex,
+    );
+  }, index);
+}
+
+async function fireStaleSpeechError(
+  page: Page,
+  index: number,
+  code = "synthesis-failed",
+): Promise<void> {
+  await page.evaluate(
+    ({ utteranceIndex, errorCode }) => {
+      (window as unknown as FakeSpeechWindow).__buddySpeechTest?.fireStaleError(
+        utteranceIndex,
+        errorCode,
+      );
+    },
+    { utteranceIndex: index, errorCode: code },
+  );
+}
+
+async function removeSpeechApi(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    Object.defineProperty(window, "speechSynthesis", {
+      configurable: true,
+      value: undefined,
+    });
+  });
+}
+
 test("[SD-001][SD-002][SD-005] sends one voice turn after Space keyup through Go", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
   let server: ChildProcess | undefined;
@@ -2087,6 +2295,402 @@ test("handles microphone changes, removals and fallback without breaking recordi
     expect(posts).toBe(beforeE + 1);
   } finally {
     await closeBuddy(app, "microphone-resilience");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-026] speaks the chosen Buddy reply in English while keeping its text", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await installFakeSpeech(page);
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns"))
+        posts += 1;
+    });
+
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await firstResponse;
+    expect(posts).toBe(1);
+    const firstReply = "That sounds great!";
+    const complexReply =
+      "That sounds wonderful — which everyday situations do you find most rewarding to talk about?";
+    await expect(page.getByText(firstReply, { exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Сложный" }).click();
+    await page.locator(".conversation").click();
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await secondResponse;
+    expect(posts).toBe(2);
+    await expect(page.getByText(complexReply, { exact: true })).toBeVisible();
+
+    const buddyMessages = page.locator(".message.buddy");
+    await expect(buddyMessages).toHaveCount(2);
+    const firstSpeak = buddyMessages.nth(0).locator("button.speak");
+    const secondSpeak = buddyMessages.nth(1).locator("button.speak");
+    await expect(firstSpeak).toHaveText("Озвучить");
+    await expect(secondSpeak).toHaveText("Озвучить");
+    await firstSpeak.click();
+    await expect(firstSpeak).toHaveText("Остановить");
+    await expect(firstSpeak).toHaveAttribute("aria-pressed", "true");
+    await expect(secondSpeak).toHaveText("Озвучить");
+    await expect(secondSpeak).toHaveAttribute("aria-pressed", "false");
+
+    const state = await speechState(page);
+    expect(state.speakCalls).toBe(1);
+    expect(state.utterances).toHaveLength(1);
+    expect(state.utterances[0]).toMatchObject({
+      text: firstReply,
+      lang: "en-US",
+    });
+    await expect(page.getByText(firstReply, { exact: true })).toBeVisible();
+    await expect(page.getByText(complexReply, { exact: true })).toBeVisible();
+  } finally {
+    await closeBuddy(app, "SD-026");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-027] stops speech and restarts the same reply from the beginning", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await installFakeSpeech(page);
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns"))
+        posts += 1;
+    });
+    await page.locator(".conversation").click();
+    const response = page.waitForResponse(
+      (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await response;
+    expect(posts).toBe(1);
+
+    const reply = "That sounds great!";
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+    const speak = page.locator(".message.buddy").nth(0).locator("button.speak");
+    await speak.click();
+    await expect(speak).toHaveText("Остановить");
+    let state = await speechState(page);
+    expect(state.utterances).toHaveLength(1);
+    const firstId = state.utterances[0].id;
+    expect(state.utterances[0]).toMatchObject({ text: reply, lang: "en-US" });
+
+    await speak.click();
+    await expect(speak).toHaveText("Озвучить");
+    state = await speechState(page);
+    expect(state.cancelCalls).toBe(1);
+    expect(state.utterances).toHaveLength(1);
+
+    await speak.click();
+    await expect(speak).toHaveText("Остановить");
+    state = await speechState(page);
+    expect(state.speakCalls).toBe(2);
+    expect(state.utterances).toHaveLength(2);
+    expect(state.utterances[1].id).not.toBe(firstId);
+    expect(state.utterances[1]).toMatchObject({ text: reply, lang: "en-US" });
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+  } finally {
+    await closeBuddy(app, "SD-027");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-028] stops speech before the next recording and keeps Buddy out of the transcript", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await installFakeSpeech(page);
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns"))
+        posts += 1;
+    });
+    const meterElement = meter(page);
+    const buddyReply1 = "That sounds great!";
+    const buddyReply2 = "I remember your English practice.";
+
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await firstResponse;
+    expect(posts).toBe(1);
+    await expect(page.getByText(buddyReply1, { exact: true })).toBeVisible();
+
+    // Starting recording with the button stops speech before getUserMedia.
+    const firstBuddy = page.locator(".message.buddy").nth(0);
+    const firstSpeak = firstBuddy.locator("button.speak");
+    await firstSpeak.click();
+    await expect(firstSpeak).toHaveText("Остановить");
+    await page.getByRole("button", { name: "Записать" }).click();
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await expect
+      .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+        timeout: 5_000,
+      })
+      .toBeGreaterThan(0);
+    await expect(firstSpeak).toHaveText("Озвучить");
+    let state = await speechState(page);
+    let lastCancel = state.events.lastIndexOf("cancel");
+    let lastMic = state.events.lastIndexOf("getUserMedia");
+    expect(lastCancel).toBeGreaterThanOrEqual(0);
+    expect(lastMic).toBeGreaterThan(lastCancel);
+
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.getByRole("button", { name: "Остановить и отправить" }).click();
+    const second = await secondResponse;
+    expect(posts).toBe(2);
+    await expect(page.getByText(buddyReply2, { exact: true })).toBeVisible();
+    const secondHistory = JSON.parse(
+      (await second.headerValue("x-e2e-history")) ?? "[]",
+    ) as { role: string; text: string }[];
+    const secondUserHistory = secondHistory.filter(
+      (message) => message.role === "user",
+    );
+    expect(secondUserHistory).toHaveLength(1);
+    expect(secondUserHistory[0].text).toBe("I like to practice English");
+    expect(secondUserHistory[0].text).not.toContain(buddyReply1);
+
+    // Starting recording with Space also stops speech before getUserMedia.
+    const secondSpeak = page.locator(".message.buddy").nth(1).locator("button.speak");
+    await secondSpeak.click();
+    await expect(secondSpeak).toHaveText("Остановить");
+    await page.locator(".conversation").click();
+    const thirdResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await expect
+      .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+        timeout: 5_000,
+      })
+      .toBeGreaterThan(0);
+    await expect(secondSpeak).toHaveText("Озвучить");
+    state = await speechState(page);
+    lastCancel = state.events.lastIndexOf("cancel");
+    lastMic = state.events.lastIndexOf("getUserMedia");
+    expect(lastCancel).toBeGreaterThanOrEqual(0);
+    expect(lastMic).toBeGreaterThan(lastCancel);
+    await page.keyboard.up("Space");
+    const third = await thirdResponsePromise;
+    expect(posts).toBe(3);
+
+    const userMessages = page.locator(".message.user p");
+    await expect(userMessages).toHaveCount(3);
+    const userTexts = await userMessages.allInnerTexts();
+    expect(userTexts).toEqual([
+      "I like to practice English",
+      "I like to practice English",
+      "I like to practice English",
+    ]);
+    expect(userTexts.join("\n")).not.toContain(buddyReply1);
+    expect(userTexts.join("\n")).not.toContain(buddyReply2);
+
+    const thirdHistory = JSON.parse(
+      (await third.headerValue("x-e2e-history")) ?? "[]",
+    ) as { role: string; text: string }[];
+    const thirdUserHistory = thirdHistory.filter(
+      (message) => message.role === "user",
+    );
+    expect(thirdUserHistory).toHaveLength(2);
+    expect(
+      thirdUserHistory.every((message) => message.text === "I like to practice English"),
+    ).toBe(true);
+    expect(
+      thirdUserHistory.some(
+        (message) =>
+          message.text.includes(buddyReply1) || message.text.includes(buddyReply2),
+      ),
+    ).toBe(false);
+  } finally {
+    await closeBuddy(app, "SD-028");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("handles speech failures, stale callbacks and switching without breaking the dialogue", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await installFakeSpeech(page);
+    await page.reload();
+
+    let posts = 0;
+    page.on("request", (request) => {
+      if (request.method() === "POST" && request.url().endsWith("/v1/turns"))
+        posts += 1;
+    });
+    const reply1 = "That sounds great!";
+    const reply2 = "I remember your English practice.";
+
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await firstResponse;
+    expect(posts).toBe(1);
+    await expect(page.getByText(reply1, { exact: true })).toBeVisible();
+
+    const speak1 = page.locator(".message.buddy").nth(0).locator("button.speak");
+    await configureSpeech(page, { errorOnSpeak: "canceled" });
+    await expect(page.getByText("Не удалось озвучить ответ.")).toHaveCount(0);
+    await speak1.click();
+    await expect(speak1).toHaveText("Озвучить");
+    await expect(page.getByText("Не удалось озвучить ответ.")).toHaveCount(0);
+    await configureSpeech(page, { errorOnSpeak: "interrupted" });
+    await speak1.click();
+    await expect(speak1).toHaveText("Озвучить");
+    await expect(page.getByText("Не удалось озвучить ответ.")).toHaveCount(0);
+
+    await configureSpeech(page, { errorOnSpeak: "synthesis-failed" });
+    await speak1.click();
+    await expect(page.getByText("Не удалось озвучить ответ.")).toBeVisible();
+    await expect(speak1).toHaveText("Озвучить");
+    await expect(page.locator(".message")).toHaveCount(2);
+    await expect(page.getByRole("button", { name: "Повторить" })).toHaveCount(0);
+
+    // A failed speech attempt does not prevent the next recording.
+    await page.locator(".conversation").click();
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await secondResponse;
+    expect(posts).toBe(2);
+    await expect(page.getByText(reply2, { exact: true })).toBeVisible();
+
+    const speak2 = page.locator(".message.buddy").nth(1).locator("button.speak");
+    const beforeSwitch = await speechState(page);
+    const firstSpeechIndex = beforeSwitch.utterances.length;
+    await speak1.click();
+    await expect(speak1).toHaveText("Остановить");
+    await speak2.click();
+    await expect(speak2).toHaveText("Остановить");
+    await expect(speak1).toHaveText("Озвучить");
+    let state = await speechState(page);
+    expect(state.cancelCalls).toBe(beforeSwitch.cancelCalls + 1);
+    expect(state.utterances).toHaveLength(firstSpeechIndex + 2);
+    expect(state.utterances[firstSpeechIndex]).toMatchObject({
+      text: reply1,
+      lang: "en-US",
+    });
+    expect(state.utterances[firstSpeechIndex + 1]).toMatchObject({
+      text: reply2,
+      lang: "en-US",
+    });
+
+    await fireStaleSpeechEnd(page, firstSpeechIndex);
+    await fireStaleSpeechError(page, firstSpeechIndex, "synthesis-failed");
+    await expect(speak2).toHaveText("Остановить");
+    await expect(speak2).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByText("Не удалось озвучить ответ.")).toHaveCount(0);
+
+    await configureSpeech(page, { throwOnSpeak: true });
+    await speak1.click();
+    await expect(page.getByText("Не удалось озвучить ответ.")).toBeVisible();
+    await expect(speak1).toHaveText("Озвучить");
+    await expect(speak2).toHaveText("Озвучить");
+    await expect(page.locator(".message")).toHaveCount(4);
+    await expect(page.getByRole("button", { name: "Повторить" })).toHaveCount(0);
+
+    await removeSpeechApi(page);
+    await speak1.click();
+    await expect(page.getByText("Озвучивание недоступно.")).toBeVisible();
+    await expect(speak1).toHaveText("Озвучить");
+    await expect(page.locator(".message")).toHaveCount(4);
+    await page.locator(".conversation").click();
+    const thirdResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await thirdResponse;
+    expect(posts).toBe(3);
+    await expect(page.locator(".message")).toHaveCount(6);
+  } finally {
+    await closeBuddy(app, "reply-speech-resilience");
     await stopProcess(server);
     await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

@@ -55,6 +55,22 @@ function buildConversationMarkdown(items: Message[]): string {
   return `# Разговор с Buddy\n\n${blocks.join('\n')}`;
 }
 
+function getSpeechSynthesis(): SpeechSynthesis | null {
+  if (typeof window === 'undefined') return null;
+  const speechWindow = window as Window & { speechSynthesis?: SpeechSynthesis };
+  const synthesis = speechWindow.speechSynthesis;
+  return synthesis && typeof synthesis.cancel === 'function' ? synthesis : null;
+}
+
+function getSpeechApi(): { synthesis: SpeechSynthesis; Utterance: typeof SpeechSynthesisUtterance } | null {
+  if (typeof window === 'undefined') return null;
+  const speechWindow = window as Window & { speechSynthesis?: SpeechSynthesis; SpeechSynthesisUtterance?: typeof SpeechSynthesisUtterance };
+  const synthesis = speechWindow.speechSynthesis;
+  const Utterance = speechWindow.SpeechSynthesisUtterance;
+  if (!synthesis || typeof synthesis.speak !== 'function' || typeof synthesis.cancel !== 'function' || typeof Utterance !== 'function') return null;
+  return { synthesis, Utterance };
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [status, setStatus] = useState<Status>('ready');
@@ -66,6 +82,9 @@ export default function Home() {
   const [persona, setPersona] = useState<PersonaId>('buddy');
   const [audioInputs, setAudioInputs] = useState<AudioInput[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState('');
+  const [speakingIndex, setSpeakingIndex] = useState<number | null>(null);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechTokenRef = useRef(0);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -222,6 +241,66 @@ export default function Home() {
     }
   };
 
+  const stopSpeaking = () => {
+    speechTokenRef.current += 1;
+    const active = activeUtteranceRef.current;
+    if (active) {
+      active.onend = null;
+      active.onerror = null;
+    }
+    activeUtteranceRef.current = null;
+    setSpeakingIndex(null);
+    const synthesis = getSpeechSynthesis();
+    if (!synthesis || !(active || synthesis.speaking || synthesis.pending)) return;
+    try {
+      synthesis.cancel();
+    } catch {
+      /* The platform speech API may be unavailable or fail to cancel. */
+    }
+  };
+
+  const speakMessage = (index: number, text: string) => {
+    if (speakingIndex === index) {
+      stopSpeaking();
+      return;
+    }
+    const api = getSpeechApi();
+    if (!api) {
+      stopSpeaking();
+      setNotice('Озвучивание недоступно.');
+      return;
+    }
+    stopSpeaking();
+    const token = ++speechTokenRef.current;
+    const utterance = new api.Utterance(text);
+    utterance.lang = 'en-US';
+    activeUtteranceRef.current = utterance;
+    setSpeakingIndex(index);
+    const finish = () => {
+      if (speechTokenRef.current !== token) return;
+      activeUtteranceRef.current = null;
+      setSpeakingIndex(null);
+    };
+    utterance.onend = finish;
+    utterance.onerror = (event) => {
+      if (speechTokenRef.current !== token) return;
+      activeUtteranceRef.current = null;
+      setSpeakingIndex(null);
+      if (event.error === 'canceled' || event.error === 'interrupted') return;
+      setNotice('Не удалось озвучить ответ.');
+    };
+    try {
+      api.synthesis.speak(utterance);
+    } catch {
+      if (speechTokenRef.current !== token) return;
+      utterance.onend = null;
+      utterance.onerror = null;
+      activeUtteranceRef.current = null;
+      setSpeakingIndex(null);
+      setNotice('Не удалось озвучить ответ.');
+    }
+  };
+
   const stopRecording = () => {
     if (recorder.current?.state === 'recording') recorder.current.stop();
   };
@@ -355,6 +434,7 @@ export default function Home() {
   };
 
   const startNewConversation = () => {
+    stopSpeaking();
     setMessages([]);
     setFailedTurn(null);
     setTopicIndex(null);
@@ -368,6 +448,7 @@ export default function Home() {
       if (messages.length >= maxHistoryMessages) setNotice('История заполнена. Начните новый разговор.');
       return;
     }
+    stopSpeaking();
     const token = ++sessionToken.current;
     cancelled.current = false;
     pendingStart.current = { token, fromSpace };
@@ -462,6 +543,7 @@ export default function Home() {
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current);
     stopMeter();
+    stopSpeaking();
   }, []);
 
   useEffect(() => {
@@ -512,7 +594,7 @@ export default function Home() {
     </section>
     <section className="conversation" aria-live="polite">
       <div className="current-persona"><img src={activePersona.avatar} width="40" height="40" alt="" /><span className="current-persona-text"><span className="current-persona-name">{activePersona.name}</span><span className="current-persona-desc">{activePersona.description}</span></span></div>
-      {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'buddy' && message.speakerAvatar && <img className="label-avatar" src={message.speakerAvatar} width="20" height="20" alt="" />}{message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : `Скопировать ответ ${message.speaker ?? 'Buddy'}`} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
+      {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'buddy' && message.speakerAvatar && <img className="label-avatar" src={message.speakerAvatar} width="20" height="20" alt="" />}{message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}</div><div className="message-actions"><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : `Скопировать ответ ${message.speaker ?? 'Buddy'}`} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button>{message.role === 'buddy' && <button type="button" className="speak" aria-pressed={speakingIndex === index} aria-label={speakingIndex === index ? `Остановить озвучивание ответа ${message.speaker ?? 'Buddy'}` : `Озвучить ответ ${message.speaker ?? 'Buddy'}`} disabled={status !== 'ready'} onClick={(event) => { if (event.detail > 0) event.currentTarget.blur(); speakMessage(index, message.text); }}>{speakingIndex === index ? 'Остановить' : 'Озвучить'}</button>}</div></div><p lang="en">{message.text}</p></article>)}
       {status === 'waiting' && <p className="waiting">Ждём ответ {activePersona.name}…</p>}
     </section>
     <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button><div ref={meterRef} className="meter" role="meter" aria-label="Уровень микрофона" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} data-state="idle" data-level="0"><div ref={meterFillRef} className="meter-fill" aria-hidden="true" /></div><span className="mic-picker"><select className="mic" aria-label="Микрофон" value={selectedDeviceId} disabled={status !== 'ready' || audioInputs.length === 0} onPointerDown={() => { pointerSelecting.current = true; }} onKeyDown={() => { pointerSelecting.current = false; }} onBlur={() => { pointerSelecting.current = false; }} onChange={(event) => { const next = event.currentTarget.value; selectedDeviceIdRef.current = next; setSelectedDeviceId(next); if (pointerSelecting.current) { pointerSelecting.current = false; event.currentTarget.blur(); } }}><option value="">По умолчанию</option>{audioInputs.map((input) => <option key={input.id} value={input.id}>{input.label}</option>)}</select></span>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>

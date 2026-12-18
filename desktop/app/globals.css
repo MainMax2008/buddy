@@ -50,6 +50,11 @@ button.topic:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .copy { padding: 4px 10px; border-radius: 6px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 12px; font-weight: 650; min-width: 96px; }
 .copy:hover { background: #e9efe9; }
 .copy:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
+.message-actions { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.speak { padding: 4px 10px; border-radius: 6px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 12px; font-weight: 650; min-width: 96px; }
+.speak:hover:not(:disabled) { background: #e9efe9; }
+.speak:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
+.speak:disabled { opacity: .55; cursor: default; }
 .message p { margin: 0; font-size: 19px; line-height: 1.5; }
 .message.buddy { padding-left: 28px; }
 .meter { flex: 0 0 120px; width: 120px; height: 10px; border-radius: 999px; background: #dedbd2; overflow: hidden; }
