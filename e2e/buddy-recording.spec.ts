@@ -666,6 +666,151 @@ test("[SD-011][SD-012] downloads the open conversation as Markdown", async () =>
   }
 });
 
+test("[SD-013][SD-014][SD-015] suggests warm-up topics in an empty dialogue", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+
+    const topicButton = page.getByRole("button", {
+      name: "Предложить тему для разминки",
+    });
+    await expect(topicButton).toBeVisible();
+    await expect(topicButton).toHaveText("Предложить тему");
+    await expect(page.locator(".topic-question")).toHaveCount(0);
+    await expect(page.getByText("Вопрос для разминки")).toHaveCount(0);
+
+    // Mouse click shows the first question and releases focus.
+    await topicButton.click();
+    const question = page.locator(".topic-question");
+    await expect(question).toBeVisible();
+    await expect(question).toHaveAttribute("lang", "en");
+    await expect(page.getByText("Вопрос для разминки")).toBeVisible();
+    const otherButton = page.getByRole("button", {
+      name: "Предложить другой вопрос",
+    });
+    await expect(otherButton).toHaveText("Другой вопрос");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("topic");
+    const q1 = (await question.textContent())?.trim() ?? "";
+    expect(q1.length).toBeGreaterThan(0);
+
+    await otherButton.click();
+    const q2 = (await question.textContent())?.trim() ?? "";
+    await otherButton.click();
+    const q3 = (await question.textContent())?.trim() ?? "";
+    expect(q2).not.toBe(q1);
+    expect(q3).not.toBe(q2);
+    expect(q3).not.toBe(q1);
+
+    // Keyboard activation keeps focus and still switches the question.
+    await otherButton.focus();
+    await page.keyboard.press("Enter");
+    const q4 = (await question.textContent())?.trim() ?? "";
+    expect(q4).not.toBe(q3);
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).toContain("topic");
+
+    // A turn from the user's own topic sends empty history and hides the topic.
+    let recordedHistory = "";
+    await page.route("**/v1/turns", async (route) => {
+      const request = route.request();
+      const contentType = request.headers()["content-type"] ?? "";
+      const boundary = /boundary=(.+)$/.exec(contentType)?.[1] ?? "";
+      const body = request.postDataBuffer()?.toString("utf8") ?? "";
+      const historyPart = body
+        .split(`--${boundary}`)
+        .find((part) => part.includes('name="history"'));
+      recordedHistory =
+        historyPart?.split("\r\n\r\n")[1]?.replace(/\r\n$/, "") ?? "";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          transcript: "My own topic answer",
+          reply: "Great, tell me more about it!",
+        }),
+      });
+    });
+    const ownResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.getByRole("button", { name: "Записать" }).click();
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Остановить и отправить" }).click();
+    await ownResponse;
+    expect(recordedHistory).toBe(JSON.stringify([]));
+    expect(recordedHistory).not.toContain(q4);
+    await expect(
+      page.getByText("My own topic answer", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("Great, tell me more about it!", { exact: true }),
+    ).toBeVisible();
+    await expect(page.locator(".warmup")).toHaveCount(0);
+    await expect(page.locator(".topic-question")).toHaveCount(0);
+    expect(
+      (await page.locator(".message").allInnerTexts()).join("\n"),
+    ).not.toContain(q4);
+
+    // The proposed topic never reaches the Markdown export.
+    const exportFile = join(scratch, "topic-export.md");
+    await hookDownload(app, exportFile);
+    await page
+      .getByRole("button", { name: "Скачать разговор в файл .md" })
+      .click();
+    await waitDownload(app);
+    const markdown = await readFile(exportFile, "utf8");
+    expect(markdown).not.toContain(q4);
+    expect(markdown).not.toContain("Вопрос для разминки");
+    expect(markdown).toContain("My own topic answer");
+    expect(markdown).toContain("Great, tell me more about it!");
+
+    // Reload returns to an empty dialogue with the initial topic button.
+    await page.unroute("**/v1/turns");
+    await page.reload();
+    await expect(page.locator(".message")).toHaveCount(0);
+    await expect(
+      page.getByText("Чтобы начать, скажите что-нибудь по-английски."),
+    ).toBeVisible();
+    const freshTopicButton = page.getByRole("button", {
+      name: "Предложить тему для разминки",
+    });
+    await expect(freshTopicButton).toHaveText("Предложить тему");
+    await expect(page.locator(".topic-question")).toHaveCount(0);
+
+    // After a mouse click on the topic button, Space starts recording at once.
+    await freshTopicButton.click();
+    await expect(page.locator(".topic-question")).toBeVisible();
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("topic");
+    const spaceResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await spaceResponse;
+  } finally {
+    await closeBuddy(app, "SD-013-SD-014-SD-015");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("denial and early keyup leave recording inactive", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
   let server: ChildProcess | undefined;

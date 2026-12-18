@@ -12,6 +12,15 @@ button.export:hover { background: #e9efe9; }
 button.export:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .conversation { flex: 1; padding: 42px 8px; overflow-y: auto; }
 .empty, .waiting { color: #77736a; text-align: center; margin-top: 20vh; }
+.warmup { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 20vh; }
+.warmup .empty { margin-top: 0; }
+.warmup + .waiting { margin-top: 16px; }
+.topic-card { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.topic-label { margin: 0; color: #3e5b4b; font-size: 13px; font-weight: 700; }
+.topic-question { margin: 0; max-width: 560px; font-size: 19px; line-height: 1.5; text-align: center; }
+button.topic { padding: 8px 16px; border-radius: 8px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 13px; font-weight: 650; }
+button.topic:hover { background: #e9efe9; }
+button.topic:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .message { max-width: 720px; margin: 0 auto 28px; }
 .message-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 7px; }
 .label { color: #3e5b4b; font-size: 13px; font-weight: 700; margin-bottom: 7px; }
