@@ -4,7 +4,8 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
 
 type Message = { role: 'user' | 'buddy'; text: string };
 type Status = 'ready' | 'recording' | 'waiting';
-type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean };
+type Complexity = 'simple' | 'complex';
+type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean; complexity: Complexity };
 
 const maxHistoryMessages = 100;
 
@@ -35,6 +36,7 @@ export default function Home() {
   const [failedTurn, setFailedTurn] = useState<FailedTurn | null>(null);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
   const [topicIndex, setTopicIndex] = useState<number | null>(null);
+  const [complexity, setComplexity] = useState<Complexity>('simple');
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
@@ -59,7 +61,7 @@ export default function Home() {
     setNotice(message);
   };
 
-  const sendTurn = async (audio: Blob, history: Message[] = messages) => {
+  const sendTurn = async (audio: Blob, history: Message[] = messages, level: Complexity = complexity) => {
     if (!audio.size) {
       setStatus('ready');
       setFailedTurn(null);
@@ -69,6 +71,7 @@ export default function Home() {
     const form = new FormData();
     form.append('audio', audio, 'turn.webm');
     form.append('history', JSON.stringify(history));
+    form.append('complexity', level);
     setStatus('waiting');
     try {
       const response = await fetch('/v1/turns', { method: 'POST', body: form });
@@ -83,7 +86,7 @@ export default function Home() {
       setNotice('Реплика обработана.');
     } catch (error) {
       const retryable = !(error instanceof Error && error.message === 'unusable recording');
-      setFailedTurn({ audio, history: [...history], retryable });
+      setFailedTurn({ audio, history: [...history], retryable, complexity: level });
       setStatus('ready');
       setNotice(retryable ? 'Не удалось отправить запись. Повторите отправку или запишите новую реплику.' : 'Не удалось разобрать запись. Запишите реплику заново.');
     }
@@ -131,10 +134,16 @@ export default function Home() {
     setTopicIndex((current) => current === null ? 0 : (current + 1) % warmupQuestions.length);
   };
 
+  const changeComplexity = (next: Complexity, event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 0) event.currentTarget.blur();
+    setComplexity(next);
+  };
+
   const startNewConversation = () => {
     setMessages([]);
     setFailedTurn(null);
     setTopicIndex(null);
+    setComplexity('simple');
     setNotice('Новый разговор начат.');
   };
 
@@ -224,12 +233,12 @@ export default function Home() {
         <img src="/brand/bear.webp" width="51" height="56" alt="" />
         <img src="/brand/buddy.svg" width="116" height="40" alt="" />
       </h1>
-      {(messages.length > 0 || historyFull) && <div className="header-actions">{messages.length > 0 && <button type="button" className="export" aria-label="Скачать разговор в файл .md" onClick={exportConversation}>Скачать .md</button>}{historyFull && <button type="button" onClick={startNewConversation}>Новый разговор</button>}</div>}
+      <div className="header-actions"><div className="levels" role="group" aria-label="Сложность речи"><button type="button" className="level" aria-pressed={complexity === 'simple'} disabled={status !== 'ready'} onClick={(event) => changeComplexity('simple', event)}>Простой</button><button type="button" className="level" aria-pressed={complexity === 'complex'} disabled={status !== 'ready'} onClick={(event) => changeComplexity('complex', event)}>Сложный</button></div>{messages.length > 0 && <button type="button" className="export" aria-label="Скачать разговор в файл .md" onClick={exportConversation}>Скачать .md</button>}{historyFull && <button type="button" onClick={startNewConversation}>Новый разговор</button>}</div>
     </header>
     <section className="conversation" aria-live="polite">
       {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'user' ? 'Вы' : 'Buddy'}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : 'Скопировать ответ Buddy'} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
       {status === 'waiting' && <p className="waiting">Ждём ответ Buddy…</p>}
     </section>
-    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
+    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
   </main>;
 }

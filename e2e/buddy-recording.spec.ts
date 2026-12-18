@@ -811,6 +811,147 @@ test("[SD-013][SD-014][SD-015] suggests warm-up topics in an empty dialogue", as
   }
 });
 
+test("[SD-016][SD-017] switches speech complexity without clearing history", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+
+    const complexReply =
+      "That sounds wonderful — which everyday situations do you find most rewarding to talk about?";
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      if (request.method() !== "POST" || !request.url().endsWith("/v1/turns")) return;
+      posts.push(request.method());
+    });
+
+    const simpleButton = page.getByRole("button", { name: "Простой" });
+    const complexButton = page.getByRole("button", { name: "Сложный" });
+    await expect(page.locator(".header-actions .levels")).toBeVisible();
+    await expect(simpleButton).toHaveAttribute("aria-pressed", "true");
+    await expect(complexButton).toHaveAttribute("aria-pressed", "false");
+    await expect(page.locator("button.export")).toHaveCount(0);
+
+    // Turn 1 uses the default simple level.
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const firstResult = await firstResponse;
+    await expect(page.getByText("That sounds great!")).toBeVisible();
+    expect(posts).toHaveLength(1);
+    expect(await firstResult.headerValue("x-e2e-level")).toBe("simple");
+    await expect(page.locator(".message")).toHaveCount(2);
+
+    // The level switch and the export button coexist in the header without overlap.
+    await expect(page.locator("button.export")).toBeVisible();
+    const headerOverlap = await page.evaluate(() => {
+      const levels = document.querySelector(".levels")?.getBoundingClientRect();
+      const exportButton = document
+        .querySelector("button.export")
+        ?.getBoundingClientRect();
+      if (!levels || !exportButton) return true;
+      return !(
+        levels.right <= exportButton.left ||
+        exportButton.right <= levels.left ||
+        levels.bottom <= exportButton.top ||
+        exportButton.bottom <= levels.top
+      );
+    });
+    expect(headerOverlap).toBe(false);
+
+    // Mouse click switches to complex, releases focus and keeps the two messages.
+    await complexButton.click();
+    await expect(complexButton).toHaveAttribute("aria-pressed", "true");
+    await expect(simpleButton).toHaveAttribute("aria-pressed", "false");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("level");
+    await expect(page.locator(".message")).toHaveCount(2);
+    expect(posts).toHaveLength(1);
+    const firstTurnTexts = await page.locator(".message").allInnerTexts();
+    expect(firstTurnTexts[0]).toContain("I like to practice English");
+    expect(firstTurnTexts[1]).toContain("That sounds great!");
+
+    // Space starts recording immediately after the mouse click on the level button.
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const secondResult = await secondResponse;
+    await expect(page.getByText(complexReply, { exact: true })).toBeVisible();
+    expect(posts).toHaveLength(2);
+    expect(await secondResult.headerValue("x-e2e-level")).toBe("complex");
+    await expect(page.locator(".message")).toHaveCount(4);
+    const twoTurns = await page.locator(".message").allInnerTexts();
+    expect(twoTurns[0]).toContain("I like to practice English");
+    expect(twoTurns[1]).toContain("That sounds great!");
+    expect(twoTurns[2]).toContain("I like to practice English");
+    expect(twoTurns[3]).toContain(complexReply);
+
+    // Clicking the already active button blurs it and changes nothing else.
+    await complexButton.click();
+    await expect(complexButton).toHaveAttribute("aria-pressed", "true");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("level");
+    await expect(page.locator(".message")).toHaveCount(4);
+    expect(posts).toHaveLength(2);
+
+    // Keyboard activation switches back to simple and keeps focus on the button.
+    await simpleButton.focus();
+    await page.keyboard.press("Enter");
+    await expect(simpleButton).toHaveAttribute("aria-pressed", "true");
+    await expect(complexButton).toHaveAttribute("aria-pressed", "false");
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).toContain("level");
+    await expect(page.locator(".message")).toHaveCount(4);
+
+    // Turn 3 goes in simple mode, keeps the whole history and gets a short reply.
+    await page.locator(".conversation").click();
+    const thirdResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    const thirdResult = await thirdResponse;
+    expect(posts).toHaveLength(3);
+    expect(await thirdResult.headerValue("x-e2e-level")).toBe("simple");
+    await expect(page.locator(".message")).toHaveCount(6);
+    const allTurns = await page.locator(".message").allInnerTexts();
+    expect(allTurns[0]).toContain("I like to practice English");
+    expect(allTurns[1]).toContain("That sounds great!");
+    expect(allTurns[2]).toContain("I like to practice English");
+    expect(allTurns[3]).toContain(complexReply);
+    expect(allTurns[4]).toContain("I like to practice English");
+    expect(allTurns[5]).toContain("That sounds great!");
+  } finally {
+    await closeBuddy(app, "SD-016-SD-017");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
 test("denial and early keyup leave recording inactive", async () => {
   const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
   let server: ChildProcess | undefined;

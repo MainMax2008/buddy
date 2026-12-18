@@ -148,12 +148,19 @@ func (g *Groq) Transcribe(ctx context.Context, audio []byte) (string, error) {
 	return strings.TrimSpace(*response.Text), nil
 }
 
-func (g *Groq) Reply(ctx context.Context, history []DialogueMessage, transcript string) (string, error) {
+func systemPrompt(level string) string {
+	if level == levelComplex {
+		return "You are a friendly conversational English practice partner. Continue the conversation naturally in English. Do not correct or explain the user's English; use richer, more varied vocabulary and more sophisticated sentence structures while staying on the same topic, and end with an engaging conversational question or comment."
+	}
+	return "You are a friendly conversational English practice partner. Continue the conversation naturally in English. Do not correct or explain the user's English; reply in one or two short sentences using everyday, common vocabulary, and end with a simple conversational question or comment."
+}
+
+func (g *Groq) Reply(ctx context.Context, history []DialogueMessage, transcript, level string) (string, error) {
 	type chatMessage struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
-	messages := []chatMessage{{Role: "system", Content: "You are a friendly conversational English practice partner. Continue the conversation naturally in English. Do not correct or explain the user's English; reply briefly with a conversational question or comment."}}
+	messages := []chatMessage{{Role: "system", Content: systemPrompt(level)}}
 	for _, message := range history {
 		role := message.Role
 		if role == "buddy" {

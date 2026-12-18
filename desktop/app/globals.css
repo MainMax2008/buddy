@@ -7,6 +7,12 @@ header { display: flex; align-items: center; gap: 12px; border-bottom: 1px solid
 .brand img { display: block; }
 header { flex-wrap: wrap; }
 .header-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.levels { display: inline-flex; align-items: center; gap: 4px; }
+button.level { padding: 4px 10px; border-radius: 6px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 12px; font-weight: 650; }
+button.level:hover:not(:disabled) { background: #e9efe9; }
+button.level[aria-pressed="true"] { background: #e9efe9; border-color: #3e5b4b; }
+button.level:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
+button.level:disabled { opacity: .55; cursor: default; }
 button.export { padding: 4px 10px; border-radius: 6px; border: 1px solid #cfd8d1; background: transparent; color: #3e5b4b; font-size: 12px; font-weight: 650; }
 button.export:hover { background: #e9efe9; }
 button.export:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
