@@ -7,7 +7,7 @@ import {
 } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createConnection } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -138,6 +138,57 @@ async function launchBuddy(userDataDir: string): Promise<ElectronApplication> {
   expect(args).not.toMatch(/--(?:no|disable)-sandbox/);
   await demoPause();
   return app;
+}
+
+async function hookDownload(
+  app: ElectronApplication,
+  savePath: string,
+): Promise<void> {
+  await app.evaluate(({ session }, path) => {
+    const target = globalThis as unknown as {
+      __buddyDownload?: Promise<{ ok: boolean; error?: string }>;
+    };
+    target.__buddyDownload = new Promise((resolve) => {
+      const timer = setTimeout(
+        () =>
+          resolve({
+            ok: false,
+            error: "will-download did not fire within 5 seconds",
+          }),
+        5_000,
+      );
+      session.defaultSession.once("will-download", (_event, item) => {
+        clearTimeout(timer);
+        const filename = item.getFilename();
+        if (filename !== "buddy-conversation.md") {
+          item.cancel();
+          resolve({
+            ok: false,
+            error: `unexpected download filename: ${filename}`,
+          });
+          return;
+        }
+        item.setSavePath(path);
+        item.once("done", (_doneEvent, state) => {
+          resolve(
+            state === "completed"
+              ? { ok: true }
+              : { ok: false, error: `download state: ${state}` },
+          );
+        });
+      });
+    });
+  }, savePath);
+}
+
+async function waitDownload(app: ElectronApplication): Promise<void> {
+  const result = await app.evaluate(async () => {
+    const target = globalThis as unknown as {
+      __buddyDownload: Promise<{ ok: boolean; error?: string }>;
+    };
+    return target.__buddyDownload;
+  });
+  expect(result.ok, result.error).toBe(true);
 }
 
 test("[SD-001][SD-002][SD-005] sends one voice turn after Space keyup through Go", async () => {
@@ -448,6 +499,168 @@ test("[SD-009][SD-010] copies only the selected message text", async () => {
     ).toContain("copy");
   } finally {
     await closeBuddy(app, "SD-009-SD-010");
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-011][SD-012] downloads the open conversation as Markdown", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  let app: ElectronApplication | undefined;
+  try {
+    server = await startGo(scratch);
+    app = await launchBuddy(join(scratch, "electron-profile"));
+    const page = await app.firstWindow();
+    await expect(page).toHaveTitle("Buddy");
+    const exportButton = page.getByRole("button", {
+      name: "Скачать разговор в файл .md",
+    });
+    await expect(exportButton).toHaveCount(0);
+
+    // Turn 1 goes through the real Go fake.
+    await page.locator(".conversation").click();
+    const firstResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await firstResponse;
+    await expect(
+      page.getByText("I like to practice English", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByText("That sounds great!", { exact: true }),
+    ).toBeVisible();
+
+    // Turn 2 is served by a route with different texts.
+    await page.route("**/v1/turns", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          transcript: "Second transcript",
+          reply: "Second reply",
+        }),
+      });
+    });
+    await page.locator(".conversation").click();
+    const secondResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await secondResponse;
+    await expect(
+      page.getByText("Second transcript", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByText("Second reply", { exact: true })).toBeVisible();
+
+    // Mouse click exports the current conversation and releases focus.
+    const firstFile = join(scratch, "export-1.md");
+    await hookDownload(app, firstFile);
+    await exportButton.click();
+    await waitDownload(app);
+    expect(await readFile(firstFile, "utf8")).toBe(
+      "# Разговор с Buddy\n\n" +
+        "## Вы\n\nI like to practice English\n\n" +
+        "## Buddy\n\nThat sounds great!\n\n" +
+        "## Вы\n\nSecond transcript\n\n" +
+        "## Buddy\n\nSecond reply\n",
+    );
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).not.toContain("export");
+
+    // Keyboard activation exports the same file and keeps focus on the button.
+    const secondFile = join(scratch, "export-2.md");
+    await exportButton.focus();
+    await hookDownload(app, secondFile);
+    await page.keyboard.press("Enter");
+    await waitDownload(app);
+    expect(await readFile(secondFile, "utf8")).toBe(
+      await readFile(firstFile, "utf8"),
+    );
+    expect(
+      await page.evaluate(() => document.activeElement?.className ?? ""),
+    ).toContain("export");
+
+    // Reload starts an empty conversation with no persisted state.
+    await page.unroute("**/v1/turns");
+    await page.reload();
+    await expect(
+      page.getByText("Чтобы начать, скажите что-нибудь по-английски."),
+    ).toBeVisible();
+    await expect(page.locator(".message")).toHaveCount(0);
+    await expect(exportButton).toHaveCount(0);
+    expect(
+      await page.evaluate(() => ({
+        local: localStorage.length,
+        session: sessionStorage.length,
+      })),
+    ).toEqual({ local: 0, session: 0 });
+
+    // A new conversation exports only its own messages.
+    await page.route("**/v1/turns", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          transcript: "New conversation transcript",
+          reply: "New conversation reply",
+        }),
+      });
+    });
+    await page.locator(".conversation").click();
+    const thirdResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    await page.keyboard.up("Space");
+    await thirdResponse;
+    await expect(
+      page.getByText("New conversation transcript", { exact: true }),
+    ).toBeVisible();
+    const thirdFile = join(scratch, "export-3.md");
+    await hookDownload(app, thirdFile);
+    await exportButton.click();
+    await waitDownload(app);
+    const thirdMarkdown = await readFile(thirdFile, "utf8");
+    expect(thirdMarkdown).toBe(
+      "# Разговор с Buddy\n\n" +
+        "## Вы\n\nNew conversation transcript\n\n" +
+        "## Buddy\n\nNew conversation reply\n",
+    );
+    expect(thirdMarkdown).not.toContain("I like to practice English");
+    expect(thirdMarkdown).not.toContain("That sounds great!");
+    expect(thirdMarkdown).not.toContain("Second transcript");
+    expect(thirdMarkdown).not.toContain("Second reply");
+
+    // After a mouse click on export, Space starts recording right away.
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    const fourthResponse = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/v1/turns") && response.status() === 200,
+    );
+    await page.keyboard.up("Space");
+    await fourthResponse;
+  } finally {
+    await closeBuddy(app, "SD-011-SD-012");
     await stopProcess(server);
     await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

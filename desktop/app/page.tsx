@@ -8,6 +8,11 @@ type FailedTurn = { audio: Blob; history: Message[]; retryable: boolean };
 
 const maxHistoryMessages = 100;
 
+function buildConversationMarkdown(items: Message[]): string {
+  const blocks = items.map((message) => `## ${message.role === 'user' ? 'Вы' : 'Buddy'}\n\n${message.text}\n`);
+  return `# Разговор с Buddy\n\n${blocks.join('\n')}`;
+}
+
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [status, setStatus] = useState<Status>('ready');
@@ -83,6 +88,25 @@ export default function Home() {
       copyTimer.current = null;
       setCopiedIndex(null);
       setNotice('Не удалось скопировать реплику.');
+    }
+  };
+
+  const exportConversation = (event: MouseEvent<HTMLButtonElement>) => {
+    if (event.detail > 0) event.currentTarget.blur();
+    try {
+      const url = URL.createObjectURL(new Blob([buildConversationMarkdown(messages)], { type: 'text/markdown;charset=utf-8' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'buddy-conversation.md';
+      document.body.appendChild(link);
+      try {
+        link.click();
+      } finally {
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch {
+      setNotice('Не удалось скачать разговор.');
     }
   };
 
@@ -178,7 +202,7 @@ export default function Home() {
         <img src="/brand/bear.webp" width="51" height="56" alt="" />
         <img src="/brand/buddy.svg" width="116" height="40" alt="" />
       </h1>
-      {historyFull && <button onClick={startNewConversation}>Новый разговор</button>}
+      {(messages.length > 0 || historyFull) && <div className="header-actions">{messages.length > 0 && <button type="button" className="export" aria-label="Скачать разговор в файл .md" onClick={exportConversation}>Скачать .md</button>}{historyFull && <button type="button" onClick={startNewConversation}>Новый разговор</button>}</div>}
     </header>
     <section className="conversation" aria-live="polite">
       {messages.length === 0 ? <p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'user' ? 'Вы' : 'Buddy'}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : 'Скопировать ответ Buddy'} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
