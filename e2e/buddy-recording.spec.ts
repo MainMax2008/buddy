@@ -7,7 +7,7 @@ import {
 } from "@playwright/test";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createConnection } from "node:net";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -112,7 +112,7 @@ async function startGo(scratch: string): Promise<ChildProcess> {
   }
 }
 
-async function launchBuddy(userDataDir: string): Promise<ElectronApplication> {
+async function launchBuddy(userDataDir: string, audioFile = wav): Promise<ElectronApplication> {
   const app = await electron.launch({
     executablePath: electronExecutable(),
     slowMo: demoSlowMo,
@@ -121,7 +121,7 @@ async function launchBuddy(userDataDir: string): Promise<ElectronApplication> {
       "--enable-sandbox",
       "--use-fake-device-for-media-stream",
       "--use-fake-ui-for-media-stream",
-      `--use-file-for-fake-audio-capture=${wav}`,
+      `--use-file-for-fake-audio-capture=${audioFile}`,
       `--user-data-dir=${userDataDir}`,
     ],
     env: { ...process.env, ELECTRON_ENABLE_LOGGING: "0" },
@@ -138,6 +138,111 @@ async function launchBuddy(userDataDir: string): Promise<ElectronApplication> {
   expect(args).not.toMatch(/--(?:no|disable)-sandbox/);
   await demoPause();
   return app;
+}
+
+async function writeWav(
+  filePath: string,
+  segments: { seconds: number; amplitude: number }[],
+): Promise<void> {
+  const sampleRate = 16_000;
+  const totalSamples = segments.reduce(
+    (sum, segment) => sum + Math.round(segment.seconds * sampleRate),
+    0,
+  );
+  const data = Buffer.alloc(totalSamples * 2);
+  let offset = 0;
+  for (const segment of segments) {
+    const count = Math.round(segment.seconds * sampleRate);
+    for (let i = 0; i < count; i += 1) {
+      const sample = segment.amplitude === 0
+        ? 0
+        : Math.round(
+            Math.sin((2 * Math.PI * 440 * i) / sampleRate) *
+              segment.amplitude *
+              32767,
+          );
+      data.writeInt16LE(sample, offset);
+      offset += 2;
+    }
+  }
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + data.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(data.length, 40);
+  await writeFile(filePath, Buffer.concat([header, data]));
+}
+
+function meter(page: Page) {
+  return page.locator('[role="meter"][aria-label="Уровень микрофона"]');
+}
+
+async function sampleMeterPeak(page: Page, durationMs: number): Promise<number> {
+  return page.evaluate(
+    (ms) =>
+      new Promise<number>((resolvePeak) => {
+        let peak = 0;
+        const started = performance.now();
+        const timer = window.setInterval(() => {
+          const element = document.querySelector(
+            '[role="meter"][aria-label="Уровень микрофона"]',
+          );
+          const value = Number(element?.getAttribute("aria-valuenow") ?? "0");
+          if (Number.isFinite(value) && value > peak) peak = value;
+          if (performance.now() - started >= ms) {
+            window.clearInterval(timer);
+            resolvePeak(peak);
+          }
+        }, 40);
+      }),
+    durationMs,
+  );
+}
+
+async function measureRecordingPeak(
+  scratch: string,
+  audioFile: string,
+  label: string,
+): Promise<number> {
+  const app = await launchBuddy(
+    join(scratch, `profile-${label}`),
+    audioFile,
+  );
+  try {
+    const page = await app.firstWindow();
+    let posts = 0;
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        request.url().endsWith("/v1/turns")
+      )
+        posts += 1;
+    });
+    await page.locator(".conversation").click();
+    await page.keyboard.down("Space");
+    await expect(
+      page.getByRole("button", { name: "Остановить и отправить" }),
+    ).toBeVisible();
+    const peak = await sampleMeterPeak(page, 1_000);
+    expect(posts).toBe(0);
+    const response = page.waitForResponse(
+      (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+    );
+    await page.keyboard.up("Space");
+    await response;
+    return peak;
+  } finally {
+    await closeBuddy(app, label);
+  }
 }
 
 async function hookDownload(
@@ -1210,6 +1315,351 @@ test("denial and early keyup leave recording inactive", async () => {
     await expect(page.getByRole("button", { name: "Записать" })).toBeVisible();
   } finally {
     if (app) await app.close();
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-021] shows a louder meter level for a louder recording", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  try {
+    server = await startGo(scratch);
+    const quietWav = join(scratch, "quiet.wav");
+    const loudWav = join(scratch, "loud.wav");
+    await writeWav(quietWav, [{ seconds: 1, amplitude: 0.03 }]);
+    await writeWav(loudWav, [{ seconds: 1, amplitude: 0.45 }]);
+    const quietPeak = await measureRecordingPeak(
+      scratch,
+      quietWav,
+      "SD-021-quiet",
+    );
+    const loudPeak = await measureRecordingPeak(
+      scratch,
+      loudWav,
+      "SD-021-loud",
+    );
+    expect(quietPeak).toBeGreaterThan(0);
+    expect(loudPeak).toBeGreaterThan(quietPeak + 15);
+    expect(loudPeak).toBeLessThanOrEqual(100);
+    expect([quietPeak, loudPeak].filter((value) => value === 100)).toHaveLength(0);
+  } finally {
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-022] silences the meter on pauses and unavailable microphones", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  try {
+    server = await startGo(scratch);
+
+    const pauseWav = join(scratch, "pause.wav");
+    await writeWav(pauseWav, [
+      { seconds: 0.8, amplitude: 0.45 },
+      { seconds: 1.5, amplitude: 0 },
+    ]);
+    const pauseApp = await launchBuddy(join(scratch, "profile-pause"), pauseWav);
+    try {
+      const page = await pauseApp.firstWindow();
+      const meterElement = meter(page);
+      let posts = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/v1/turns")
+        )
+          posts += 1;
+      });
+      await page.locator(".conversation").click();
+      await page.keyboard.down("Space");
+      await expect(
+        page.getByRole("button", { name: "Остановить и отправить" }),
+      ).toBeVisible();
+      await expect(meterElement).toHaveAttribute("data-state", "recording");
+      await expect
+        .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+          timeout: 5_000,
+          intervals: [50, 100, 200],
+        })
+        .toBeGreaterThan(15);
+      await expect
+        .poll(async () => {
+          await expect(meterElement).toHaveAttribute(
+            "data-state",
+            "recording",
+          );
+          await expect(
+            page.getByRole("button", { name: "Остановить и отправить" }),
+          ).toBeVisible();
+          return Number(await meterElement.getAttribute("aria-valuenow"));
+        }, { timeout: 5_000, intervals: [50, 100, 200] })
+        .toBeLessThanOrEqual(5);
+      await expect(meterElement).toHaveAttribute("data-state", "recording");
+      expect(posts).toBe(0);
+      const response = page.waitForResponse(
+        (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+      );
+      await page.keyboard.up("Space");
+      await response;
+    } finally {
+      await closeBuddy(pauseApp, "SD-022-pause");
+    }
+
+    const silentWav = join(scratch, "silent.wav");
+    await writeWav(silentWav, [{ seconds: 1, amplitude: 0 }]);
+    const silentApp = await launchBuddy(join(scratch, "profile-silent"), silentWav);
+    try {
+      const page = await silentApp.firstWindow();
+      const meterElement = meter(page);
+      let posts = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/v1/turns")
+        )
+          posts += 1;
+      });
+      await page.locator(".conversation").click();
+      await page.keyboard.down("Space");
+      await expect(
+        page.getByRole("button", { name: "Остановить и отправить" }),
+      ).toBeVisible();
+      await expect(meterElement).toHaveAttribute("data-state", "recording");
+      expect(await sampleMeterPeak(page, 700)).toBe(0);
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      expect(posts).toBe(0);
+      const response = page.waitForResponse(
+        (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+      );
+      await page.keyboard.up("Space");
+      await response;
+    } finally {
+      await closeBuddy(silentApp, "SD-022-silent");
+    }
+
+    const deniedApp = await launchBuddy(join(scratch, "profile-denied"));
+    try {
+      const page = await deniedApp.firstWindow();
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, "mediaDevices", {
+          value: {
+            getUserMedia: async () => {
+              throw new DOMException("denied", "NotAllowedError");
+            },
+          },
+        });
+      });
+      await page.reload();
+      let posts = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/v1/turns")
+        )
+          posts += 1;
+      });
+      await page.getByRole("button", { name: "Записать" }).click();
+      await expect(page.getByText(/Разрешите Buddy доступ/)).toBeVisible();
+      const meterElement = meter(page);
+      await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      expect(await sampleMeterPeak(page, 300)).toBe(0);
+      expect(posts).toBe(0);
+    } finally {
+      await closeBuddy(deniedApp, "SD-022-denied");
+    }
+
+    const trackApp = await launchBuddy(join(scratch, "profile-track"));
+    try {
+      const page = await trackApp.firstWindow();
+      await page.addInitScript(() => {
+        const original = navigator.mediaDevices.getUserMedia.bind(
+          navigator.mediaDevices,
+        );
+        navigator.mediaDevices.getUserMedia = async (constraints) => {
+          const stream = await original(constraints);
+          (
+            window as unknown as { __buddyTestStream?: MediaStream }
+          ).__buddyTestStream = stream;
+          return stream;
+        };
+      });
+      await page.reload();
+      await page.locator(".conversation").click();
+      await page.keyboard.down("Space");
+      await expect(
+        page.getByRole("button", { name: "Остановить и отправить" }),
+      ).toBeVisible();
+      const meterElement = meter(page);
+      await expect
+        .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+          timeout: 5_000,
+        })
+        .toBeGreaterThan(10);
+      const stopped = await page.evaluate(() => {
+        const stream = (
+          window as unknown as { __buddyTestStream?: MediaStream }
+        ).__buddyTestStream;
+        const track = stream?.getAudioTracks()[0];
+        if (!track) return false;
+        track.stop();
+        track.dispatchEvent(new Event("ended"));
+        return true;
+      });
+      expect(stopped).toBe(true);
+      await expect
+        .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+          timeout: 3_000,
+        })
+        .toBe(0);
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      expect(await sampleMeterPeak(page, 500)).toBe(0);
+    } finally {
+      await closeBuddy(trackApp, "SD-022-track");
+    }
+  } finally {
+    await stopProcess(server);
+    await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+});
+
+test("[SD-023] resets the microphone meter after recording ends", async () => {
+  const scratch = await mkdtemp(join(tmpdir(), "buddy-e2e-"));
+  let server: ChildProcess | undefined;
+  try {
+    server = await startGo(scratch);
+    const successApp = await launchBuddy(join(scratch, "profile-success"));
+    try {
+      const page = await successApp.firstWindow();
+      const meterElement = meter(page);
+      let posts = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/v1/turns")
+        )
+          posts += 1;
+      });
+      await page.locator(".conversation").click();
+      await page.keyboard.down("Space");
+      await expect(
+        page.getByRole("button", { name: "Остановить и отправить" }),
+      ).toBeVisible();
+      await expect
+        .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+          timeout: 5_000,
+        })
+        .toBeGreaterThan(0);
+      const response = page.waitForResponse(
+        (value) => value.url().endsWith("/v1/turns") && value.status() === 200,
+      );
+      await page.keyboard.up("Space");
+      await response;
+      expect(posts).toBe(1);
+      await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      await expect(page.getByText("That sounds great!")).toBeVisible();
+
+      await page.keyboard.down("Space");
+      await expect(
+        page.getByRole("button", { name: "Остановить и отправить" }),
+      ).toBeVisible();
+      await expect
+        .poll(async () => Number(await meterElement.getAttribute("aria-valuenow")), {
+          timeout: 5_000,
+        })
+        .toBeGreaterThan(0);
+      await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await expect(
+        page.getByText("Запись отменена: окно Buddy больше не активно."),
+      ).toBeVisible();
+      await page.keyboard.up("Space");
+      await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      expect(posts).toBe(1);
+
+      await page.addInitScript(() => {
+        const original = navigator.mediaDevices.getUserMedia.bind(
+          navigator.mediaDevices,
+        );
+        navigator.mediaDevices.getUserMedia = async (constraints) => {
+          await new Promise((resolveDelay) => setTimeout(resolveDelay, 200));
+          return original(constraints);
+        };
+      });
+      await page.reload();
+      await page.locator(".conversation").click();
+      await page.keyboard.down("Space");
+      await page.keyboard.up("Space");
+      await page.waitForTimeout(450);
+      await expect(page.getByRole("button", { name: "Записать" })).toBeVisible();
+      await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      expect(await sampleMeterPeak(page, 300)).toBe(0);
+      expect(posts).toBe(1);
+    } finally {
+      await closeBuddy(successApp, "SD-023-success");
+    }
+
+    const errorApp = await launchBuddy(join(scratch, "profile-error"));
+    try {
+      const page = await errorApp.firstWindow();
+      await page.addInitScript(() => {
+        class ErrorRecorder {
+          state = "inactive";
+          mimeType = "audio/webm";
+          stream: MediaStream;
+          ondataavailable: ((event: { data: Blob }) => void) | null = null;
+          onerror: (() => void) | null = null;
+          onstop: (() => void) | null = null;
+          constructor(stream: MediaStream) {
+            this.stream = stream;
+          }
+          start() {
+            this.state = "recording";
+            setTimeout(() => {
+              this.state = "inactive";
+              this.onerror?.();
+            }, 150);
+          }
+          stop() {
+            this.state = "inactive";
+            this.onstop?.();
+          }
+        }
+        (
+          window as unknown as { MediaRecorder: typeof ErrorRecorder }
+        ).MediaRecorder = ErrorRecorder;
+      });
+      await page.reload();
+      let posts = 0;
+      page.on("request", (request) => {
+        if (
+          request.method() === "POST" &&
+          request.url().endsWith("/v1/turns")
+        )
+          posts += 1;
+      });
+      await page.getByRole("button", { name: "Записать" }).click();
+      await expect(
+        page.getByText("Запись прервалась. Попробуйте ещё раз."),
+      ).toBeVisible();
+      const meterElement = meter(page);
+      await expect(meterElement).toHaveAttribute("aria-valuenow", "0");
+      await expect(meterElement).toHaveAttribute("data-level", "0");
+      await expect(meterElement).toHaveAttribute("data-state", "idle");
+      expect(await sampleMeterPeak(page, 300)).toBe(0);
+      expect(posts).toBe(0);
+    } finally {
+      await closeBuddy(errorApp, "SD-023-error");
+    }
+  } finally {
     await stopProcess(server);
     await rm(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

@@ -57,12 +57,152 @@ export default function Home() {
   const pendingStart = useRef<{ token: number; fromSpace: boolean } | null>(null);
   const sessionToken = useRef(0);
   const cancelled = useRef(false);
+  const meterRef = useRef<HTMLDivElement | null>(null);
+  const meterFillRef = useRef<HTMLDivElement | null>(null);
+  const meterState = useRef<{ token: number; frame: number | null; cleanup: (() => void) | null; level: number; lastFrame: number; lastPublish: number }>({ token: 0, frame: null, cleanup: null, level: 0, lastFrame: 0, lastPublish: 0 });
+
+  const resetMeterDom = (state: 'idle' | 'recording' = 'idle') => {
+    if (meterFillRef.current) meterFillRef.current.style.transform = 'scaleX(0)';
+    const meter = meterRef.current;
+    if (meter) {
+      meter.dataset.state = state;
+      meter.dataset.level = '0';
+      meter.setAttribute('aria-valuenow', '0');
+    }
+  };
+
+  const stopMeter = () => {
+    const state = meterState.current;
+    state.token += 1;
+    if (state.frame !== null) {
+      cancelAnimationFrame(state.frame);
+      state.frame = null;
+    }
+    const cleanup = state.cleanup;
+    state.cleanup = null;
+    if (cleanup) cleanup();
+    state.level = 0;
+    state.lastFrame = 0;
+    state.lastPublish = 0;
+    resetMeterDom('idle');
+  };
+
+  const startMeter = (stream: MediaStream) => {
+    stopMeter();
+    const state = meterState.current;
+    const token = ++state.token;
+    resetMeterDom('idle');
+    let context: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let analyser: AnalyserNode | null = null;
+    let frame: number | null = null;
+    let trackEnded = false;
+    const track = stream.getAudioTracks()[0];
+    const handleEnded = () => {
+      if (state.token !== token) return;
+      trackEnded = true;
+      state.level = 0;
+      state.lastFrame = 0;
+      state.lastPublish = 0;
+      if (frame !== null) {
+        cancelAnimationFrame(frame);
+        frame = null;
+        state.frame = null;
+      }
+      resetMeterDom('idle');
+    };
+    try {
+      if (typeof window.AudioContext !== 'function') {
+        resetMeterDom('idle');
+        return;
+      }
+      context = new AudioContext();
+      source = context.createMediaStreamSource(stream);
+      analyser = context.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const buffer = new Float32Array(analyser.fftSize);
+      const cleanup = () => {
+        if (frame !== null) {
+          cancelAnimationFrame(frame);
+          frame = null;
+        }
+        track?.removeEventListener('ended', handleEnded);
+        try { source?.disconnect(); } catch { /* already disconnected */ }
+        try { analyser?.disconnect(); } catch { /* already disconnected */ }
+        const closing = context;
+        context = null;
+        if (closing) void closing.close().catch(() => {});
+      };
+      state.cleanup = cleanup;
+      track?.addEventListener('ended', handleEnded);
+      if (context.state === 'suspended') {
+        void context.resume().then(() => {
+          if (state.token === token) resetMeterDom('recording');
+        }).catch(() => {
+          if (state.token === token) resetMeterDom('idle');
+        });
+      } else {
+        resetMeterDom('recording');
+      }
+      const loop = (now: number) => {
+        if (state.token !== token) return;
+        const dt = state.lastFrame ? Math.min(0.5, Math.max(0, (now - state.lastFrame) / 1000)) : 0;
+        state.lastFrame = now;
+        let rms = 0;
+        if (!trackEnded) {
+          analyser!.getFloatTimeDomainData(buffer);
+          let sum = 0;
+          for (let i = 0; i < buffer.length; i += 1) sum += buffer[i] * buffer[i];
+          rms = Math.sqrt(sum / buffer.length);
+        }
+        let target = 0;
+        if (rms > 0) {
+          const db = 20 * Math.log10(rms);
+          target = Math.max(0, Math.min(1, (db + 55) / 52));
+        }
+        if (target > state.level) state.level = target;
+        else if (dt > 0) {
+          state.level *= Math.exp(-dt / 0.15);
+          if (state.level < 0.005) state.level = 0;
+        }
+        if (meterFillRef.current) meterFillRef.current.style.transform = `scaleX(${state.level.toFixed(3)})`;
+        if (state.lastPublish === 0 || now - state.lastPublish >= 100) {
+          state.lastPublish = now;
+          const value = Math.round(state.level * 100);
+          const meter = meterRef.current;
+          if (meter) {
+            meter.dataset.level = String(value);
+            meter.setAttribute('aria-valuenow', String(value));
+          }
+        }
+        frame = requestAnimationFrame(loop);
+        state.frame = frame;
+      };
+      frame = requestAnimationFrame(loop);
+      state.frame = frame;
+    } catch {
+      if (frame !== null) cancelAnimationFrame(frame);
+      state.frame = null;
+      const cleanup = state.cleanup;
+      state.cleanup = null;
+      if (cleanup) cleanup();
+      else {
+        track?.removeEventListener('ended', handleEnded);
+        try { source?.disconnect(); } catch { /* already disconnected */ }
+        try { analyser?.disconnect(); } catch { /* already disconnected */ }
+        if (context) void context.close().catch(() => {});
+      }
+      resetMeterDom('idle');
+    }
+  };
 
   const stopRecording = () => {
     if (recorder.current?.state === 'recording') recorder.current.stop();
   };
 
   const cancelRecording = (message: string) => {
+    stopMeter();
     sessionToken.current += 1;
     pendingStart.current = null;
     cancelled.current = true;
@@ -176,35 +316,42 @@ export default function Home() {
     const token = ++sessionToken.current;
     cancelled.current = false;
     pendingStart.current = { token, fromSpace };
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
       if (pendingStart.current?.token !== token || (fromSpace && !spaceHeld.current)) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       pendingStart.current = null;
-      const mediaRecorder = new MediaRecorder(stream);
+      const activeStream = stream;
+      const mediaRecorder = new MediaRecorder(activeStream);
       chunks.current = [];
       mediaRecorder.ondataavailable = (event) => { if (event.data.size) chunks.current.push(event.data); };
       mediaRecorder.onerror = () => {
-        stream.getTracks().forEach((track) => track.stop());
+        stopMeter();
+        activeStream.getTracks().forEach((track) => track.stop());
         recorder.current = null;
         setStatus('ready');
         setNotice('Запись прервалась. Попробуйте ещё раз.');
       };
       mediaRecorder.onstop = () => {
-        stream.getTracks().forEach((track) => track.stop());
+        stopMeter();
+        activeStream.getTracks().forEach((track) => track.stop());
         recorder.current = null;
         if (cancelled.current) return;
         const audio = new Blob(chunks.current, { type: mediaRecorder.mimeType || 'audio/webm' });
         void sendTurn(audio);
       };
       recorder.current = mediaRecorder;
+      startMeter(activeStream);
       mediaRecorder.start();
       setStatus('recording');
       setNotice('Идёт запись. Отпустите пробел или нажмите «Остановить и отправить».');
     } catch {
+      stopMeter();
       pendingStart.current = null;
+      stream?.getTracks().forEach((track) => track.stop());
       setStatus('ready');
       setNotice('Не удалось включить микрофон. Разрешите Buddy доступ: Системные настройки macOS → Конфиденциальность и безопасность → Микрофон.');
     }
@@ -212,6 +359,7 @@ export default function Home() {
 
   useEffect(() => () => {
     if (copyTimer.current) clearTimeout(copyTimer.current);
+    stopMeter();
   }, []);
 
   useEffect(() => {
@@ -265,6 +413,6 @@ export default function Home() {
       {messages.length === 0 ? <div className="warmup"><p className="empty">Чтобы начать, скажите что-нибудь по-английски.</p>{topicIndex !== null && <div className="topic-card"><p className="topic-label">Вопрос для разминки</p><p className="topic-question" lang="en">{warmupQuestions[topicIndex]}</p></div>}<button type="button" className="topic" aria-label={topicIndex === null ? 'Предложить тему для разминки' : 'Предложить другой вопрос'} onClick={showNextTopic}>{topicIndex === null ? 'Предложить тему' : 'Другой вопрос'}</button></div> : messages.map((message, index) => <article className={`message ${message.role}`} key={`${message.role}-${index}`}><div className="message-head"><div className="label">{message.role === 'buddy' && message.speakerAvatar && <img className="label-avatar" src={message.speakerAvatar} width="20" height="20" alt="" />}{message.role === 'user' ? 'Вы' : (message.speaker ?? 'Buddy')}</div><button type="button" className="copy" aria-label={message.role === 'user' ? 'Скопировать реплику' : `Скопировать ответ ${message.speaker ?? 'Buddy'}`} onClick={(event) => void copyMessage(message.text, index, event)}>{copiedIndex === index ? 'Скопировано' : 'Копировать'}</button></div><p lang="en">{message.text}</p></article>)}
       {status === 'waiting' && <p className="waiting">Ждём ответ {activePersona.name}…</p>}
     </section>
-    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
+    <footer><button className={status === 'recording' ? 'recording' : ''} onClick={() => status === 'recording' ? stopRecording() : void startRecording()} disabled={status === 'waiting' || historyFull}>{status === 'recording' ? 'Остановить и отправить' : 'Записать'}</button><div ref={meterRef} className="meter" role="meter" aria-label="Уровень микрофона" aria-valuemin={0} aria-valuemax={100} aria-valuenow={0} data-state="idle" data-level="0"><div ref={meterFillRef} className="meter-fill" aria-hidden="true" /></div>{failedTurn?.retryable && <button onClick={() => void sendTurn(failedTurn.audio, failedTurn.history, failedTurn.complexity, failedTurn.persona)} disabled={status === 'waiting'}>Повторить</button>}{failedTurn && !failedTurn.retryable && <button onClick={() => setFailedTurn(null)} disabled={status === 'waiting'}>Записать заново</button>}<span>{status === 'recording' ? 'Говорите по-английски.' : 'Зажмите пробел, чтобы говорить. Отпустите, чтобы остановить запись.'}</span>{notice && <small>{notice}</small>}</footer>
   </main>;
 }

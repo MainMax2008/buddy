@@ -52,6 +52,9 @@ button.topic:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .copy:focus-visible { outline: 2px solid #3e5b4b; outline-offset: 2px; }
 .message p { margin: 0; font-size: 19px; line-height: 1.5; }
 .message.buddy { padding-left: 28px; }
+.meter { flex: 0 0 120px; width: 120px; height: 10px; border-radius: 999px; background: #dedbd2; overflow: hidden; }
+.meter-fill { width: 100%; height: 100%; border-radius: 999px; background: #3e5b4b; transform: scaleX(0); transform-origin: left center; }
+.meter[data-state="idle"] .meter-fill { background: #cfd8d1; }
 footer { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; border-top: 1px solid #dedbd2; padding-top: 20px; }
 button { border: 0; border-radius: 10px; padding: 13px 25px; background: #3e5b4b; color: white; font: inherit; font-weight: 650; cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
